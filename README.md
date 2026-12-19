@@ -190,8 +190,8 @@ $ vhdl_lang --config vhdl_ls.toml --why src/old/fifo.vhd   # explain a single fi
 $ vhdl_lang --config vhdl_ls.toml --why src                # files in a folder that are neither analyzed nor excluded
 ```
 
-`--why` on a file prints the library patterns that include or exclude it. If no pattern matches, it prints hints such as
-a wildcard that stops at a folder boundary (`*` instead of `**`), an exclude pattern that only matches a folder name, a
+`--why` on a file prints the library patterns that include or exclude it, together with hints such as a wildcard that
+stops at a folder boundary (`*` instead of `**`), an exclude pattern that matches no file or only a folder name, a
 library definition replaced by a later configuration file, or a file outside the folder of `vhdl_ls.toml`. It exits with
 code 1 if a queried file is not analyzed or a queried folder contains files that are neither analyzed nor excluded.
 

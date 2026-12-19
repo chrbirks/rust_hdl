@@ -122,6 +122,15 @@ pub enum Hint {
         directory: PathBuf,
         hit: PatternHit,
     },
+    /// A wildcard pattern covers a folder above the file, but does not match the file.
+    /// Each `*` matches exactly one folder level, `**` matches any depth.
+    PatternFolder {
+        #[serde(serialize_with = "lossy_path")]
+        directory: PathBuf,
+        hit: PatternHit,
+    },
+    /// An exclude pattern of a library that includes the file matches no file at all
+    UnmatchedExclude { hit: PatternHit },
     /// The file extension is not one of those that folder scans look for
     Extension { extensions: Vec<String> },
 }
@@ -158,6 +167,17 @@ impl fmt::Display for Hint {
                 "{hit} includes files in {}, but does not match this file in a subfolder; \
                  '*' does not cross folder boundaries, '**' does",
                 directory.display()
+            ),
+            Hint::PatternFolder { directory, hit } => write!(
+                f,
+                "{hit} covers the folder {}, but does not match this file; \
+                 each '*' matches exactly one folder level, '**' matches any depth",
+                directory.display()
+            ),
+            Hint::UnmatchedExclude { hit } => write!(
+                f,
+                "exclude of {hit} matches no file at all; \
+                 each '*' matches exactly one folder level, '**' matches any depth"
             ),
             Hint::Extension { extensions } => {
                 write!(f, "file extension is not one of: {}", extensions.join(", "))
@@ -270,6 +290,10 @@ pub struct FileInventory {
     excluded_dirs: BTreeMap<PathBuf, Vec<PatternHit>>,
     // Wildcard patterns by the folders in which they include files
     included_dirs: BTreeMap<PathBuf, Vec<PatternHit>>,
+    // Wildcard patterns with the folder that their literal leading part names
+    pattern_dirs: Vec<(PathBuf, PatternHit)>,
+    // Exclude patterns that match nothing, by library
+    unmatched_excludes: BTreeMap<String, Vec<PatternHit>>,
     // Files included by replaced library definitions
     shadowed: BTreeMap<PathBuf, Vec<PatternHit>>,
     // Maps the canonical path of each entry to the path it is known as
@@ -282,12 +306,17 @@ impl FileInventory {
         let mut entries: BTreeMap<PathBuf, FileEntry> = BTreeMap::new();
         let mut excluded_dirs: BTreeMap<PathBuf, Vec<PatternHit>> = BTreeMap::new();
         let mut included_dirs: BTreeMap<PathBuf, Vec<PatternHit>> = BTreeMap::new();
+        let mut pattern_dirs = Vec::new();
+        let mut unmatched_excludes: BTreeMap<String, Vec<PatternHit>> = BTreeMap::new();
 
         for library in config.iter_libraries() {
             // The project reports problems with the patterns when it loads the same files
             let resolved = library.resolve_files(&mut NullMessages);
             for (pattern, files) in resolved.included.iter() {
                 let hit = PatternHit::new(library, pattern);
+                if let Some(directory) = literal_folder(pattern) {
+                    pattern_dirs.push((directory, hit.clone()));
+                }
                 for file in files {
                     let path = project_path(file);
                     if is_wildcard(pattern) {
@@ -306,6 +335,12 @@ impl FileInventory {
                 }
             }
             for (pattern, files) in resolved.excluded.iter() {
+                if files.is_empty() {
+                    unmatched_excludes
+                        .entry(library.name().to_owned())
+                        .or_default()
+                        .push(PatternHit::new(library, pattern));
+                }
                 for file in files {
                     let hit = PatternHit::new(library, pattern);
                     if file.is_dir() {
@@ -354,6 +389,8 @@ impl FileInventory {
             entries,
             excluded_dirs,
             included_dirs,
+            pattern_dirs,
+            unmatched_excludes,
             shadowed,
             canonical,
         }
@@ -456,6 +493,19 @@ impl FileInventory {
             }
         }
 
+        if let FileStatus::Analyzed { libraries, .. } | FileStatus::LoadFailed { libraries } =
+            &status
+        {
+            let mut seen = BTreeSet::new();
+            for library in libraries.iter().map(|hit| &hit.library) {
+                if seen.insert(library) {
+                    for hit in self.unmatched_excludes.get(library).into_iter().flatten() {
+                        hints.push(Hint::UnmatchedExclude { hit: hit.clone() });
+                    }
+                }
+            }
+        }
+
         if status.is_unlisted() {
             // The nearest folder in which a wildcard pattern includes files
             let nearest = path
@@ -471,6 +521,21 @@ impl FileInventory {
                             directory: directory.to_owned(),
                             hit,
                         }
+                    });
+                }
+            }
+            // Other wildcard patterns that cover a folder above the file
+            for (directory, hit) in self.pattern_dirs.iter() {
+                let mentioned = hints.iter().any(|hint| match hint {
+                    Hint::SameFolder { hit: other } | Hint::ParentFolder { hit: other, .. } => {
+                        other == hit
+                    }
+                    _ => false,
+                });
+                if !mentioned && path.starts_with(directory) {
+                    hints.push(Hint::PatternFolder {
+                        directory: directory.clone(),
+                        hit: hit.clone(),
                     });
                 }
             }
@@ -534,6 +599,18 @@ fn has_extension(path: &Path, extensions: &[String]) -> bool {
 
 fn is_wildcard(pattern: &str) -> bool {
     pattern.chars().any(|chr| matches!(chr, '?' | '*' | '['))
+}
+
+/// The folder named by the components of a wildcard pattern that precede its first wildcard
+fn literal_folder(pattern: &str) -> Option<PathBuf> {
+    if !is_wildcard(pattern) {
+        return None;
+    }
+    let literal: PathBuf = Path::new(pattern)
+        .components()
+        .take_while(|component| !is_wildcard(&component.as_os_str().to_string_lossy()))
+        .collect();
+    Some(clean(&project_path(&literal)))
 }
 
 /// The path that the project uses to identify a file
@@ -890,10 +967,98 @@ lib.exclude = ['src/old']
                 hit: fx.hit("lib", "src/*/*.vhd"),
             }]
         );
-        // Above the folders the pattern reaches: no folder to refer to
+        // Above the folders that the pattern reaches
         let report = status(&inventory, &fx.path("src/c.vhd"));
         assert_eq!(report.status, FileStatus::Unlisted);
-        assert_eq!(report.hints, vec![]);
+        assert_eq!(
+            report.hints,
+            vec![Hint::PatternFolder {
+                directory: fx.path("src"),
+                hit: fx.hit("lib", "src/*/*.vhd"),
+            }]
+        );
+    }
+
+    #[test]
+    fn file_deeper_than_the_pattern_reaches_without_included_folder_above() {
+        // No folder above `c.vhd` contains an included file
+        let fx = Fixture::new(&["fir/hdl/a.vhd", "fir/ip/x/y/c.vhd", "other/ip/d.vhd"]);
+        let inventory = fx.inventory(
+            "
+[libraries]
+lib.files = ['fir/*/*.vhd', 'fir/hdl/a.vhd', 'nowhere/*.vhd']
+",
+        );
+        assert_eq!(
+            status(&inventory, &fx.path("fir/ip/x/y/c.vhd")),
+            FileReport {
+                path: fx.path("fir/ip/x/y/c.vhd"),
+                status: FileStatus::Unlisted,
+                hints: vec![Hint::PatternFolder {
+                    directory: fx.path("fir"),
+                    hit: fx.hit("lib", "fir/*/*.vhd"),
+                }],
+            }
+        );
+        // A folder that no pattern covers
+        assert_eq!(status(&inventory, &fx.path("other/ip/d.vhd")).hints, vec![]);
+        let text = status(&inventory, &fx.path("fir/ip/x/y/c.vhd")).to_string();
+        assert!(text.contains("each '*' matches exactly one folder level"));
+    }
+
+    #[test]
+    fn pattern_folder_is_not_repeated_for_pattern_of_nearest_folder() {
+        let fx = Fixture::new(&["src/a.vhd", "src/sub/b.vhd"]);
+        let inventory = fx.inventory("[libraries]\nlib.files = ['src/*.vhd', '*/x/*.vhd']");
+        assert_eq!(
+            status(&inventory, &fx.path("src/sub/b.vhd")).hints,
+            vec![
+                Hint::ParentFolder {
+                    directory: fx.path("src"),
+                    hit: fx.hit("lib", "src/*.vhd"),
+                },
+                Hint::PatternFolder {
+                    directory: fx.root.clone(),
+                    hit: fx.hit("lib", "*/x/*.vhd"),
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn exclude_pattern_that_matches_nothing_is_hinted() {
+        // The exclude is one folder level too deep for `tests/t.vhd`
+        let fx = Fixture::new(&["fir/hdl/a.vhd", "fir/tests/t.vhd", "x/b.vhd", "doc/n.vhd"]);
+        let inventory = fx.inventory(
+            "
+[libraries]
+fir.files = ['fir/*/*.vhd']
+fir.exclude = ['fir/tests/*/*.vhd', 'fir/gone.vhd', 'fir/hdl/nope*.vhd']
+other.files = ['x/*.vhd', 'fir/hdl/a.vhd']
+other.exclude = ['x/b.vhd']
+third.files = ['x/b.vhd']
+",
+        );
+        let unmatched = |pattern: &str| Hint::UnmatchedExclude {
+            hit: fx.hit("fir", pattern),
+        };
+        let all = vec![
+            unmatched("fir/tests/*/*.vhd"),
+            unmatched("fir/gone.vhd"),
+            unmatched("fir/hdl/nope*.vhd"),
+        ];
+        let report = status(&inventory, &fx.path("fir/tests/t.vhd"));
+        assert_eq!(report.status, fx.analyzed(&[("fir", "fir/*/*.vhd")]));
+        assert_eq!(report.hints, all);
+        assert!(report
+            .to_string()
+            .contains("matches no file at all; each '*' matches exactly one folder level"));
+
+        // Every file of the library gets the hint, once, also if another library includes it
+        assert_eq!(status(&inventory, &fx.path("fir/hdl/a.vhd")).hints, all);
+        // Not for files of libraries whose excludes all match, or that are not listed
+        assert_eq!(status(&inventory, &fx.path("x/b.vhd")).hints, vec![]);
+        assert_eq!(status(&inventory, &fx.path("doc/n.vhd")).hints, vec![]);
     }
 
     #[test]
