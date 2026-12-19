@@ -115,6 +115,15 @@ impl VHDLServer {
                 }),
                 ..Default::default()
             }),
+            signature_help_provider: Some(SignatureHelpOptions {
+                trigger_characters: Some(
+                    crate::vhdl_server::signature_help::TRIGGER_CHARACTERS
+                        .map(str::to_owned)
+                        .to_vec(),
+                ),
+                retrigger_characters: None,
+                work_done_progress_options: Default::default(),
+            }),
             execute_command_provider: Some(ExecuteCommandOptions {
                 commands: crate::vhdl_server::file_report::COMMANDS
                     .map(str::to_owned)
@@ -173,5 +182,23 @@ mod tests {
         let info = result.server_info.unwrap();
         assert_eq!(info.name, "vhdl_ls");
         assert_eq!(info.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn server_offers_signature_help() {
+        let (mock, mut server) = setup_server();
+        let (_tempdir, root_uri) = temp_root_uri();
+        mock.expect_error_contains("missing vhdl_ls.toml");
+        mock.expect_warning_contains("Without library mapping");
+        #[allow(deprecated)]
+        let result = server.initialize_request(InitializeParams {
+            root_uri: Some(root_uri),
+            ..Default::default()
+        });
+        let options = result.capabilities.signature_help_provider.unwrap();
+        assert_eq!(
+            options.trigger_characters,
+            Some(vec!["(".to_owned(), ",".to_owned()])
+        );
     }
 }

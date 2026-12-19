@@ -40,6 +40,9 @@ If you utilize AI when contributing, make sure to read our [AI Policy](./AI_POLI
     - From component declaration to matching entity by default binding
     - From entity to matching component declaration by default binding
 - Supports hovering symbols
+- Signature help: shows the formals of a subprogram call, port map or generic map while typing
+    - Lists of more than 10 formals show the formals around the current one
+    - In emacs `lsp-mode` it appears after `(` and `,`; `C-S-SPC` asks for it, `M-n` and `M-p` step through overloads
 - Rename symbol
 - Find workspace symbols
 - View/find document symbols
