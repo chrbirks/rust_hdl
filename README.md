@@ -198,6 +198,41 @@ code 1 if a queried file is not analyzed or a queried folder contains files that
 Folder scans look for `.vhd` and `.vhdl` files; pass `--ext` (repeatable) to look for other extensions. Add `--json` for
 machine-readable output.
 
+### Asking the running language server
+
+The command line reads the configuration anew, so it shows what a freshly started server would analyze. To see what a
+running server has loaded, the server offers the same reports as `workspace/executeCommand` commands:
+
+| Command                     | Argument                                                           |
+|-----------------------------|--------------------------------------------------------------------|
+| `vhdl_ls.listAnalyzedFiles` | none                                                               |
+| `vhdl_ls.listExcludedFiles` | none                                                               |
+| `vhdl_ls.explainPath`       | a path or `file://` URI, or `{"path": ..., "extensions": [...]}`    |
+
+Each command returns an object with the report as data and as readable `text`. In addition to the command line, the
+server reports when its state is out of date:
+
+- `config_changed` is true if a configuration file has changed on disk since the server loaded it. The report reflects
+  the loaded configuration; `on_disk` holds the status of a file after a reload.
+- A file that the configuration includes but that was added after the project was loaded is reported as
+  `included, but not loaded`.
+- A file that the server still analyzes although it was removed or is no longer matched is reported as stale.
+- A file that was opened in the editor but is not part of the project is reported as analyzed in the anonymous library
+  `work`.
+
+For Emacs, [`vhdl_ls/editors/emacs/vhdl-ls-files.el`](vhdl_ls/editors/emacs/vhdl-ls-files.el) provides these commands
+for both `eglot` and `lsp-mode`:
+
+```elisp
+(load "/path/to/rust_hdl/vhdl_ls/editors/emacs/vhdl-ls-files.el")
+;; M-x vhdl-ls-explain-file        explain the file of the current buffer (C-u: ask for a file)
+;; M-x vhdl-ls-explain-directory   files in a folder that are neither analyzed nor excluded
+;; M-x vhdl-ls-list-analyzed-files
+;; M-x vhdl-ls-list-excluded-files
+```
+
+Call them from a buffer that is connected to `vhdl_ls`.
+
 ## Ignoring errors
 
 You can use the comment-pair `-- vhdl_ls off` and `-- vhdl_ls on` to conditionally disable and re-enable parsing of

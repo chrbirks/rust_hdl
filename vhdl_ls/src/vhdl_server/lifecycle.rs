@@ -105,6 +105,12 @@ impl VHDLServer {
                 }),
                 ..Default::default()
             }),
+            execute_command_provider: Some(ExecuteCommandOptions {
+                commands: crate::vhdl_server::file_report::COMMANDS
+                    .map(str::to_owned)
+                    .to_vec(),
+                work_done_progress_options: Default::default(),
+            }),
             workspace: Some(WorkspaceServerCapabilities {
                 file_operations: Some(WorkspaceFileOperationsServerCapabilities {
                     did_create: file_ops.clone(),

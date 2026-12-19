@@ -236,6 +236,7 @@ impl ConnectionRpcChannel {
             .on::<request::ResolveCompletionItem>(|server, params| {
                 server.resolve_completion_item(&params)
             })
+            .on::<request::ExecuteCommand>(|server, params| server.execute_command(&params))
             .on::<request::SemanticTokensFullRequest>(|server, params| {
                 server.semantic_tokens_full(&params)
             })

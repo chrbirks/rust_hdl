@@ -60,7 +60,8 @@ pub enum FileStatus {
         /// Exclude patterns of other libraries that also include the file
         excluded_by: Vec<PatternHit>,
     },
-    /// The file is included like an analyzed file, but could not be read
+    /// The file is included like an analyzed file, but is not loaded. It could not be read
+    /// or, in a running language server, was added after the project was loaded.
     LoadFailed { libraries: Vec<PatternHit> },
     /// The file matches an exclude pattern in every library that includes it.
     /// `included_by` is empty if only exclude patterns match the file.
@@ -216,10 +217,14 @@ impl fmt::Display for FileReport {
                 }
             }
             FileStatus::LoadFailed { libraries } => {
-                writeln!(f, "{path}: included, but could not be read")?;
+                writeln!(f, "{path}: included, but not loaded")?;
                 for hit in libraries {
                     writeln!(f, "  included by {hit}")?;
                 }
+                writeln!(
+                    f,
+                    "  the file could not be read, or was added after the project was loaded"
+                )?;
             }
             FileStatus::Excluded {
                 included_by,

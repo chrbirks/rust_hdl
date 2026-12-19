@@ -6,6 +6,7 @@
 
 mod completion;
 mod diagnostics;
+mod file_report;
 mod lifecycle;
 mod rename;
 pub(crate) mod semantic_tokens;

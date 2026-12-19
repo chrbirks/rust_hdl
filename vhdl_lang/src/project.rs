@@ -354,6 +354,11 @@ impl Project {
         self.root.find_all_unresolved()
     }
 
+    /// The configuration that the project was last loaded from
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     pub fn files(&self) -> impl Iterator<Item = &SourceFile> {
         self.files.values()
     }
@@ -402,6 +407,13 @@ impl SourceFile {
 
     pub fn file_name(&self) -> &Path {
         self.source.file_name()
+    }
+
+    /// The names of the libraries that the file is analyzed in, sorted
+    pub fn library_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.library_names.iter().map(Symbol::name_utf8).collect();
+        names.sort();
+        names
     }
 
     pub fn num_lines(&self) -> usize {
