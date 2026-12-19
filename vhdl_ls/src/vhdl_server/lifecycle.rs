@@ -4,6 +4,9 @@ use lsp_types::*;
 use serde_json::Value;
 use vhdl_lang::{Message, Project};
 
+/// The files that the client is asked to watch
+pub(crate) const WATCHED_FILES: [&str; 3] = ["**/vhdl_ls.toml", "**/*.vhd", "**/*.vhdl"];
+
 impl VHDLServer {
     fn apply_initial_options(&mut self, options: &Value) {
         let Some(non_project_file_handling) = options.get("nonProjectFiles") else {
@@ -21,14 +24,17 @@ impl VHDLServer {
     }
 
     /// Register capabilities on the client side:
-    /// - watch workspace config file for changes
+    /// - watch the workspace config file and VHDL files for changes
     fn register_capabilities(&mut self) {
         if self.client_supports_did_change_watched_files() {
             let register_options = DidChangeWatchedFilesRegistrationOptions {
-                watchers: vec![FileSystemWatcher {
-                    glob_pattern: GlobPattern::String("**/vhdl_ls.toml".to_owned()),
-                    kind: None,
-                }],
+                watchers: WATCHED_FILES
+                    .iter()
+                    .map(|pattern| FileSystemWatcher {
+                        glob_pattern: GlobPattern::String((*pattern).to_owned()),
+                        kind: None,
+                    })
+                    .collect(),
             };
             let params = RegistrationParams {
                 registrations: vec![Registration {

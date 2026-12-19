@@ -12,9 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use vhdl_lang::{
-    Config, FileInventory, FileReport, FileStatus, Hint, NullMessages, DEFAULT_EXTENSIONS,
-};
+use vhdl_lang::{FileInventory, FileReport, FileStatus, Hint, DEFAULT_EXTENSIONS};
 
 pub const LIST_ANALYZED_FILES: &str = "vhdl_ls.listAnalyzedFiles";
 pub const LIST_EXCLUDED_FILES: &str = "vhdl_ls.listExcludedFiles";
@@ -336,20 +334,6 @@ impl<'a> LiveState<'a> {
 }
 
 impl VHDLServer {
-    /// Read the configuration like [Self::load_config], without sending messages to the client
-    fn read_config_quietly(&self) -> Config {
-        let mut config = Config::default();
-        if self.use_external_config {
-            config.load_external_config(&mut NullMessages, self.settings.libraries_path.clone());
-        }
-        if let Some(config_file) = &self.config_file {
-            if let Ok(root_config) = Config::read_file_path(config_file) {
-                config.append(&root_config, &mut NullMessages);
-            }
-        }
-        config
-    }
-
     /// The path is a string or an object with `path` or `uri`, and optionally `extensions`.
     /// A path may be a `file://` URI; a relative path is relative to the workspace root.
     fn explain_args(&self, arguments: &[Value]) -> Result<ExplainArgs, String> {

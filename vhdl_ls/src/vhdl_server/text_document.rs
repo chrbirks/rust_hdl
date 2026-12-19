@@ -1,6 +1,6 @@
 use crate::vhdl_server::{
-    from_lsp_pos, from_lsp_range, srcpos_to_location, to_lsp_range, uri_to_file_name,
-    NonProjectFileHandling, VHDLServer,
+    from_lsp_pos, from_lsp_range, same_contents, srcpos_to_location, to_lsp_range,
+    uri_to_file_name, NonProjectFileHandling, VHDLServer,
 };
 use lsp_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
@@ -209,10 +209,4 @@ impl VHDLServer {
                 .collect(),
         )
     }
-}
-
-fn same_contents(left: &Source, right: &Source) -> bool {
-    let (left, right) = (left.contents(), right.contents());
-    left.num_lines() == right.num_lines()
-        && (0..left.num_lines()).all(|line| left.get_line(line) == right.get_line(line))
 }

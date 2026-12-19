@@ -1,6 +1,8 @@
 use crate::vhdl_server::{
-    srcpos_to_location, to_symbol_kind, uri_to_file_name, NonProjectFileHandling, VHDLServer,
+    same_contents, srcpos_to_location, to_symbol_kind, uri_to_file_name, NonProjectFileHandling,
+    VHDLServer,
 };
+use fnv::FnvHashSet;
 use fuzzy_matcher::FuzzyMatcher;
 use lsp_types::{
     CreateFilesParams, DeleteFilesParams, DidChangeWatchedFilesParams, OneOf, RenameFilesParams,
@@ -8,23 +10,63 @@ use lsp_types::{
 };
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::path::{Path, PathBuf};
 use vhdl_lang::ast::Designator;
-use vhdl_lang::{EntRef, Message, Source};
+use vhdl_lang::{EntRef, FileInventory, Message, Source};
 
 impl VHDLServer {
+    /// Follow the files on disk.
+    /// The events only name the files; what happened is read from the disk,
+    /// since clients report the same change in different ways.
     pub fn workspace_did_change_watched_files(&mut self, params: &DidChangeWatchedFilesParams) {
+        let file_names: FnvHashSet<PathBuf> = params
+            .changes
+            .iter()
+            .map(|change| uri_to_file_name(&change.uri))
+            .collect();
+
         if let Some(config_file) = &self.config_file {
-            let config_file_has_changed = params
-                .changes
-                .iter()
-                .any(|change| uri_to_file_name(&change.uri).as_path() == config_file);
-            if config_file_has_changed {
+            if file_names.contains(config_file) {
                 self.message(Message::log(
                     "Configuration file has changed, reloading project...",
                 ));
-                self.reload_project();
+                return self.reload_project();
             }
         }
+
+        let mut changed = false;
+        // The files that a reload would load, if a file is seen that is not loaded
+        let mut included = None;
+        for file_name in file_names {
+            let Some(source) = self.project.get_source(&file_name) else {
+                let included = included.get_or_insert_with(|| self.files_of_config_on_disk());
+                if file_name.is_file() && included.status_of(&file_name, &[]).status.is_analyzed() {
+                    self.message(Message::log("Found new files, reloading project..."));
+                    return self.reload_project();
+                }
+                continue;
+            };
+            if self.open_documents.contains(source.file_name()) {
+                continue;
+            }
+            match Source::from_latin1_file(source.file_name()) {
+                Ok(on_disk) if same_contents(&on_disk, &source) => continue,
+                Ok(on_disk) => self.project.update_source(&on_disk),
+                Err(_) => self
+                    .project
+                    .retain_sources(|file_name| file_name != source.file_name()),
+            }
+            changed = true;
+        }
+        if changed {
+            self.semantic_token_cache.clear();
+            self.publish_diagnostics();
+        }
+    }
+
+    fn files_of_config_on_disk(&self) -> FileInventory {
+        let root = self.config_file.as_deref().and_then(Path::parent);
+        FileInventory::from_config(&self.read_config_quietly(), root)
     }
 
     pub fn workspace_symbol(
@@ -189,12 +231,14 @@ impl VHDLServer {
 mod tests {
     use crate::vhdl_server::file_report::tests::Fixture;
     use lsp_types::{
-        DeleteFilesParams, FileDelete, FileRename, PublishDiagnosticsParams, RenameFilesParams,
+        DeleteFilesParams, DidChangeWatchedFilesParams, FileChangeType, FileDelete, FileEvent,
+        FileRename, PublishDiagnosticsParams, RenameFilesParams,
     };
     use serde_json::json;
 
     const NOTES: &str = "entity notes is\nend entity;\n";
     const EDITED: &str = "entity edited is\nend entity;\n";
+    const EDITED_NOTES: &str = "entity my_notes is\nend entity;\n";
     const BROKEN: &str = "entity broken is\nend entity other;\n";
 
     /// Expects the messages of a reload; expectations on diagnostics follow
@@ -228,6 +272,16 @@ mod tests {
 
     fn remove(fx: &Fixture, file: &str) {
         std::fs::remove_file(fx.root.join(file)).unwrap();
+    }
+
+    /// The client reports events for the files
+    fn watched(fx: &mut Fixture, typ: FileChangeType, files: &[&str]) {
+        let changes = files
+            .iter()
+            .map(|file| FileEvent::new(fx.uri(file), typ))
+            .collect();
+        fx.server
+            .workspace_did_change_watched_files(&DidChangeWatchedFilesParams { changes });
     }
 
     fn is_loaded(fx: &mut Fixture, file: &str) -> bool {
@@ -374,5 +428,144 @@ mod tests {
             }],
         });
         assert!(!is_loaded(&mut fx, "src/sub/deep/leaf.vhd"));
+    }
+
+    #[test]
+    fn files_changed_on_disk_are_read_again() {
+        let mut fx = Fixture::new();
+        write(&fx, "src/top.vhd", BROKEN);
+        expect_diagnostic(&fx, "End identifier mismatch");
+        watched(&mut fx, FileChangeType::CHANGED, &["src/top.vhd"]);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity broken is");
+
+        fx.write("src/top.vhd");
+        expect_no_diagnostics(&fx, "src/top.vhd");
+        // What happened is read from the disk, not from the kind of event
+        watched(&mut fx, FileChangeType::CREATED, &["src/top.vhd"]);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity top is");
+    }
+
+    #[test]
+    fn events_for_unchanged_files_are_ignored() {
+        let mut fx = Fixture::new();
+        watched(
+            &mut fx,
+            FileChangeType::CHANGED,
+            &["src/top.vhd", "tb/tb_top.vhd", "doc/notes.vhd"],
+        );
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity top is");
+    }
+
+    #[test]
+    fn open_files_do_not_follow_the_disk() {
+        let mut fx = Fixture::new();
+        fx.open("src/top.vhd", EDITED);
+        fx.mock
+            .expect_warning_contains("is not part of the project");
+        fx.open("doc/notes.vhd", EDITED_NOTES);
+
+        write(&fx, "src/top.vhd", BROKEN);
+        write(&fx, "doc/notes.vhd", BROKEN);
+        watched(
+            &mut fx,
+            FileChangeType::CHANGED,
+            &["src/top.vhd", "doc/notes.vhd"],
+        );
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity edited is");
+        assert_eq!(
+            fx.first_line("doc/notes.vhd").unwrap(),
+            "entity my_notes is"
+        );
+
+        // Not even when the file is removed
+        remove(&fx, "src/top.vhd");
+        watched(&mut fx, FileChangeType::DELETED, &["src/top.vhd"]);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity edited is");
+    }
+
+    #[test]
+    fn new_files_are_loaded_if_a_library_includes_them() {
+        let mut fx = Fixture::new();
+        fx.write("src/sub/added.vhd");
+        fx.write("tb/sub/tb_added.vhd");
+        fx.write("src/old/legacy3.vhd");
+        fx.write("doc/more.vhd");
+
+        // Not matched by a pattern, or excluded
+        watched(
+            &mut fx,
+            FileChangeType::CREATED,
+            &["tb/sub/tb_added.vhd", "src/old/legacy3.vhd", "doc/more.vhd"],
+        );
+        assert!(!is_loaded(&mut fx, "src/sub/added.vhd"));
+
+        fx.mock.expect_message_contains("Found new files");
+        expect_reload(&fx);
+        watched(&mut fx, FileChangeType::CREATED, &["src/sub/added.vhd"]);
+        assert!(is_loaded(&mut fx, "src/sub/added.vhd"));
+        assert!(!is_loaded(&mut fx, "tb/sub/tb_added.vhd"));
+        assert!(!is_loaded(&mut fx, "src/old/legacy3.vhd"));
+        assert!(!is_loaded(&mut fx, "doc/more.vhd"));
+        assert_eq!(
+            fx.explain("src/sub/added.vhd")["file"]["loaded_libraries"],
+            json!(["lib"])
+        );
+    }
+
+    #[test]
+    fn an_event_for_a_new_file_that_is_already_gone_is_ignored() {
+        let mut fx = Fixture::new();
+        watched(&mut fx, FileChangeType::CREATED, &["src/sub/added.vhd"]);
+        assert!(!is_loaded(&mut fx, "src/sub/added.vhd"));
+    }
+
+    #[test]
+    fn removed_files_are_dropped() {
+        let mut fx = Fixture::new();
+        write(&fx, "src/sub/deep/leaf.vhd", BROKEN);
+        expect_diagnostic(&fx, "End identifier mismatch");
+        watched(&mut fx, FileChangeType::CHANGED, &["src/sub/deep/leaf.vhd"]);
+
+        remove(&fx, "src/sub/deep/leaf.vhd");
+        expect_no_diagnostics(&fx, "src/sub/deep/leaf.vhd");
+        watched(&mut fx, FileChangeType::DELETED, &["src/sub/deep/leaf.vhd"]);
+        assert!(!is_loaded(&mut fx, "src/sub/deep/leaf.vhd"));
+        assert!(is_loaded(&mut fx, "src/top.vhd"));
+    }
+
+    #[test]
+    fn a_batch_of_events_reloads_once() {
+        let mut fx = Fixture::new();
+        fx.write("src/sub/added.vhd");
+        fx.write("src/sub/added2.vhd");
+        write(&fx, "src/top.vhd", EDITED);
+        remove(&fx, "src/sub/deep/leaf.vhd");
+        std::fs::write(
+            fx.root.join("vhdl_ls.toml"),
+            "[libraries]\nother.files = ['src/**/*.vhd']\n",
+        )
+        .unwrap();
+
+        fx.mock
+            .expect_message_contains("Configuration file has changed");
+        expect_reload(&fx);
+        watched(
+            &mut fx,
+            FileChangeType::CHANGED,
+            &[
+                "src/sub/added.vhd",
+                "src/top.vhd",
+                "vhdl_ls.toml",
+                "src/sub/added2.vhd",
+                "src/sub/deep/leaf.vhd",
+            ],
+        );
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity edited is");
+        assert_eq!(
+            fx.explain("src/sub/added2.vhd")["file"]["loaded_libraries"],
+            json!(["other"])
+        );
+        assert!(!is_loaded(&mut fx, "src/sub/deep/leaf.vhd"));
+        assert!(!is_loaded(&mut fx, "tb/tb_top.vhd"));
     }
 }

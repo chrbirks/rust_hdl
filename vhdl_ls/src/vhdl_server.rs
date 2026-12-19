@@ -24,8 +24,9 @@ use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use vhdl_lang::{
-    AnyEntKind, Case, Concurrent, Config, EntHierarchy, EntRef, Message, MessageHandler, Object,
-    Overloaded, Project, SeverityMap, Source, SrcPos, Token, Type, VHDLStandard,
+    AnyEntKind, Case, Concurrent, Config, EntHierarchy, EntRef, Message, MessageHandler,
+    NullMessages, Object, Overloaded, Project, SeverityMap, Source, SrcPos, Token, Type,
+    VHDLStandard,
 };
 
 /// The library that files outside of the project are analyzed in
@@ -161,6 +162,20 @@ impl VHDLServer {
             }
         };
 
+        config
+    }
+
+    /// Read the configuration like [Self::load_config], without sending messages to the client
+    fn read_config_quietly(&self) -> Config {
+        let mut config = Config::default();
+        if self.use_external_config {
+            config.load_external_config(&mut NullMessages, self.settings.libraries_path.clone());
+        }
+        if let Some(config_file) = &self.config_file {
+            if let Ok(root_config) = Config::read_file_path(config_file) {
+                config.append(&root_config, &mut NullMessages);
+            }
+        }
         config
     }
 
@@ -434,6 +449,12 @@ fn file_name_to_uri(file_name: &Path) -> Url {
 fn uri_to_file_name(uri: &Url) -> PathBuf {
     // @TODO return error to client
     uri.to_file_path().unwrap()
+}
+
+fn same_contents(left: &Source, right: &Source) -> bool {
+    let (left, right) = (left.contents(), right.contents());
+    left.num_lines() == right.num_lines()
+        && (0..left.num_lines()).all(|line| left.get_line(line) == right.get_line(line))
 }
 
 fn overloaded_kind(overloaded: &Overloaded) -> SymbolKind {
@@ -900,11 +921,16 @@ lib.files = [
         ",
         );
 
+        let watcher = |pattern: &str| FileSystemWatcher {
+            glob_pattern: GlobPattern::String(pattern.to_owned()),
+            kind: None,
+        };
         let register_options = DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![FileSystemWatcher {
-                glob_pattern: GlobPattern::String("**/vhdl_ls.toml".to_owned()),
-                kind: None,
-            }],
+            watchers: vec![
+                watcher("**/vhdl_ls.toml"),
+                watcher("**/*.vhd"),
+                watcher("**/*.vhdl"),
+            ],
         };
         let register_capability = RegistrationParams {
             registrations: vec![Registration {
