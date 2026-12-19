@@ -161,7 +161,7 @@ fn identifier(token: &Token) -> Option<&Symbol> {
 }
 
 /// The selected name that `tokens` ends with, and the index where it starts.
-fn name_before(tokens: &[Token]) -> Option<(usize, Vec<Symbol>)> {
+pub(crate) fn name_before(tokens: &[Token]) -> Option<(usize, Vec<Symbol>)> {
     let mut start = tokens.len().checked_sub(1)?;
     let mut name = vec![identifier(&tokens[start])?.clone()];
     while start >= 2 && tokens[start - 1].kind == Kind::Dot {
@@ -434,16 +434,19 @@ fn matching_parenthesis(tokens: &[Token]) -> Option<usize> {
 /// The declarations that can be seen from a cursor, as far as they are
 /// known after analysis: the design unit, what its use clauses make visible
 /// and the declarations of the enclosing subprogram bodies.
-struct Scope<'a> {
+pub(crate) struct Scope<'a> {
     root: &'a DesignRoot,
-    /// The design unit around the cursor. When that unit did not parse,
+    /// The design unit around the cursor. When that unit was not analysed,
     /// the unit before it in the file, which often is its entity or package.
     design: Option<EntRef<'a>>,
+    /// The entity or package of the last architecture or package body that
+    /// starts before the cursor, when no design unit around the cursor was analysed
+    primary: Option<EntRef<'a>>,
     locals: Vec<EntRef<'a>>,
     /// The library of the file
     library: Option<Symbol>,
     /// The use clauses before the cursor, read from the tokens.
-    /// Only filled in when the design unit around the cursor did not parse.
+    /// Only filled in when no design unit around the cursor was analysed.
     used: Vec<UsedName>,
 }
 
@@ -486,8 +489,27 @@ fn use_clauses(tokens: &[Token]) -> Vec<UsedName> {
     used
 }
 
+/// The name of the primary unit of the last architecture or package body
+/// that starts in `tokens`.
+fn primary_unit_name(tokens: &[Token]) -> Option<&Symbol> {
+    for (idx, token) in tokens.iter().enumerate().rev() {
+        if idx > 0 && tokens[idx - 1].kind == Kind::End {
+            continue;
+        }
+        let name = match (token.kind, &tokens[idx + 1..]) {
+            (Kind::Architecture, [_, of, name, ..]) if of.kind == Kind::Of => name,
+            (Kind::Package, [body, name, ..]) if body.kind == Kind::Body => name,
+            // An entity starts here
+            (Kind::Entity, [_, is, ..]) if is.kind == Kind::Is => return None,
+            _ => continue,
+        };
+        return identifier(name);
+    }
+    None
+}
+
 impl<'a> Scope<'a> {
-    fn at(
+    pub(crate) fn at(
         root: &'a DesignRoot,
         source: &Source,
         cursor: Position,
@@ -503,7 +525,7 @@ impl<'a> Scope<'a> {
         let _ = root.search_source(source, &mut searcher);
         let design = searcher
             .design
-            .or(searcher.preceding)
+            .or(searcher.preceding.map(|(_, id)| id))
             .map(|id| root.get_ent(id));
         let mut used = Vec::new();
         if searcher.design.is_none() {
@@ -514,7 +536,7 @@ impl<'a> Scope<'a> {
             });
             used.extend(use_clauses(tokens));
         }
-        Scope {
+        let mut scope = Scope {
             root,
             library: design
                 .and_then(|ent| ent.library_name())
@@ -522,6 +544,7 @@ impl<'a> Scope<'a> {
                 .cloned(),
             used,
             design,
+            primary: None,
             // Innermost first
             locals: searcher
                 .locals
@@ -529,7 +552,27 @@ impl<'a> Scope<'a> {
                 .rev()
                 .map(|id| root.get_ent(id))
                 .collect(),
+        };
+        if searcher.design.is_none() {
+            scope.primary = primary_unit_name(tokens)
+                .and_then(|name| scope.entity_of_work(name))
+                .filter(|primary| design.is_none_or(|design| design.id() != primary.id()));
         }
+        scope
+    }
+
+    /// The design units whose declarations are visible, the nearest first.
+    pub(crate) fn designs(&self) -> impl Iterator<Item = EntRef<'a>> + '_ {
+        self.design.into_iter().chain(self.primary)
+    }
+
+    /// The packages of the use clauses, each with the declaration
+    /// that is made visible, or none for all of them.
+    pub(crate) fn used(&self) -> impl Iterator<Item = (EntRef<'a>, Option<&Symbol>)> + '_ {
+        self.used.iter().filter_map(|used| {
+            let package = self.used_package(&used.prefix)?;
+            Some((package, used.suffix.as_ref()))
+        })
     }
 
     /// The visible entities with this designator, innermost first.
@@ -540,7 +583,7 @@ impl<'a> Scope<'a> {
             .filter(|ent| ent.designator() == designator)
             .copied()
             .collect();
-        if let Some((visibility, region)) = self.design.and_then(design_scope) {
+        for (visibility, region) in self.designs().filter_map(design_scope) {
             if let Some(named) = region.lookup_immediate(designator) {
                 push_named(&mut found, named);
             }
@@ -612,8 +655,17 @@ impl<'a> Scope<'a> {
 
     /// The entities that a selected name denotes, following libraries and packages.
     fn resolve(&self, name: &[Symbol]) -> Vec<EntRef<'a>> {
+        match self.selected(name) {
+            Prefix::Entities(found) => found,
+            // The name of a library alone denotes nothing with formals
+            Prefix::Library(_) | Prefix::AnyLibrary => Vec::new(),
+        }
+    }
+
+    /// What a selected name denotes, following libraries and packages.
+    pub(crate) fn selected(&self, name: &[Symbol]) -> Prefix<'a> {
         let Some((first, rest)) = name.split_first() else {
-            return Vec::new();
+            return Prefix::Entities(Vec::new());
         };
         let mut prefix = self.first_prefix(first);
         for symbol in rest {
@@ -640,11 +692,7 @@ impl<'a> Scope<'a> {
             };
             prefix = Prefix::Entities(selected.into_iter().collect());
         }
-        match prefix {
-            Prefix::Entities(found) => found,
-            // The name of a library alone denotes nothing with formals
-            Prefix::Library(_) | Prefix::AnyLibrary => Vec::new(),
-        }
+        prefix
     }
 
     fn first_prefix(&self, first: &Symbol) -> Prefix<'a> {
@@ -679,8 +727,8 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// What the first part of a selected name denotes
-enum Prefix<'a> {
+/// What a selected name, or the first part of one, denotes
+pub(crate) enum Prefix<'a> {
     Entities(Vec<EntRef<'a>>),
     Library(Symbol),
     /// `work`, when the library of the file is not known
@@ -704,7 +752,9 @@ fn named_entities<'a>(named: &NamedEntities<'a>) -> Vec<EntRef<'a>> {
 }
 
 /// The use clauses and the declarations of a design unit
-fn design_scope<'a>(ent: EntRef<'a>) -> Option<(Option<&'a Visibility<'a>>, &'a Region<'a>)> {
+pub(crate) fn design_scope<'a>(
+    ent: EntRef<'a>,
+) -> Option<(Option<&'a Visibility<'a>>, &'a Region<'a>)> {
     let AnyEntKind::Design(design) = ent.kind() else {
         return None;
     };
@@ -722,7 +772,7 @@ fn design_scope<'a>(ent: EntRef<'a>) -> Option<(Option<&'a Visibility<'a>>, &'a 
 }
 
 /// The declarations that can be selected from a package
-fn package_region<'a>(ent: EntRef<'a>) -> Option<&'a Region<'a>> {
+pub(crate) fn package_region<'a>(ent: EntRef<'a>) -> Option<&'a Region<'a>> {
     match ent.kind() {
         AnyEntKind::Design(
             Design::Package(_, region)
@@ -737,8 +787,8 @@ struct ScopeSearcher {
     cursor: Position,
     /// The design unit around the cursor
     design: Option<EntityId>,
-    /// The last design unit that starts before the cursor
-    preceding: Option<EntityId>,
+    /// The last design unit that starts before the cursor, and where it starts
+    preceding: Option<(Position, EntityId)>,
     /// The declarations of the subprogram bodies around the cursor, outermost first
     locals: Vec<EntityId>,
 }
@@ -747,8 +797,13 @@ impl ScopeSearcher {
     fn design_unit(&mut self, pos: SrcPos, id: Option<EntityId>) {
         if pos.contains(self.cursor) {
             self.design = id;
-        } else if pos.start() <= self.cursor {
-            self.preceding = id;
+        } else if let Some(id) = id {
+            // The design units of a file are searched in no particular order
+            let start = pos.start();
+            let is_later = self.preceding.is_none_or(|(other, _)| other < start);
+            if start <= self.cursor && is_later {
+                self.preceding = Some((start, id));
+            }
         }
     }
 }

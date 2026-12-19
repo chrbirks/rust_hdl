@@ -378,21 +378,25 @@ impl Project {
         self.files.values()
     }
 
+    /// The library of a file, which tells what `work` is in a design unit
+    /// that was not analysed.
+    fn library_of(&self, source: &Source) -> Option<&Symbol> {
+        self.files
+            .get(source.file_path())
+            .and_then(|file| file.library_names.iter().next())
+    }
+
     pub fn list_completion_options(
         &self,
         source: &Source,
         cursor: Position,
     ) -> Vec<CompletionItem<'_>> {
-        list_completion_options(&self.root, source, cursor)
+        list_completion_options(&self.root, source, cursor, self.library_of(source))
     }
 
     /// The signatures of the call or map aspect that the cursor is in
     pub fn signature_help(&self, source: &Source, cursor: Position) -> Option<SignatureHelp> {
-        let library = self
-            .files
-            .get(source.file_path())
-            .and_then(|file| file.library_names.iter().next());
-        signature_help(&self.root, source, cursor, library)
+        signature_help(&self.root, source, cursor, self.library_of(source))
     }
 
     pub fn entity_id_from_raw(&self, raw: usize) -> Option<EntityId> {

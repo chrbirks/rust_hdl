@@ -6,22 +6,75 @@
 use crate::ast::search::{
     DeclarationItem, Finished, Found, FoundDeclaration, NotFinished, SearchState, Searcher,
 };
-use crate::ast::ArchitectureBody;
+use crate::ast::{ArchitectureBody, Designator};
 use crate::completion::entity_instantiation::get_visible_entities_from_architecture;
-use crate::completion::region::completion_items_from_region;
+use crate::completion::libraries::list_all_libraries;
+use crate::completion::region::{completion_items_from_region, named_entities_to_completion_item};
+use crate::data::Symbol;
 use crate::named_entity::{DesignEnt, Visibility};
-use crate::{CompletionItem, Design, HasTokenSpan, Position, Source, TokenAccess};
+use crate::signature_help::{package_region, Scope};
+use crate::{
+    AnyEntKind, CompletionItem, Design, EntityId, HasTokenSpan, Position, Source, Token,
+    TokenAccess,
+};
+use fnv::FnvHashSet;
 use itertools::{chain, Itertools};
 use vhdl_lang::analysis::DesignRoot;
 
+/// The names that are visible at the cursor.
+///
+/// `tokens` are the tokens before the cursor and `library` is the library of the
+/// file. They tell what is visible when no design unit around the cursor was analysed.
 pub(crate) fn generic_completions<'a>(
     root: &'a DesignRoot,
     cursor: Position,
     source: &Source,
+    tokens: &[Token],
+    library: Option<&Symbol>,
 ) -> Vec<CompletionItem<'a>> {
     let mut searcher = CompletionSearcher::new(cursor, root);
     let _ = root.search_source(source, &mut searcher);
+    if !searcher.in_design {
+        let scope = Scope::at(root, source, cursor, tokens, library);
+        searcher.completions.extend(scope_completions(root, &scope));
+    }
     searcher.completions
+}
+
+/// What a cursor sees that is in no design unit that was analysed: the design
+/// unit before it, the primary unit of the unit it is in and the packages that
+/// the file uses before it.
+fn scope_completions<'a>(root: &'a DesignRoot, scope: &Scope<'a>) -> Vec<CompletionItem<'a>> {
+    let mut items = Vec::new();
+    for ent in scope.designs() {
+        if let AnyEntKind::Design(design) = ent.kind() {
+            items.extend(visible_entities_from(root, design));
+        }
+    }
+    for (package, name) in scope.used() {
+        let Some(region) = package_region(package) else {
+            continue;
+        };
+        match name {
+            Some(name) => items.extend(
+                region
+                    .lookup_immediate(&Designator::Identifier(name.clone()))
+                    .map(|named| named_entities_to_completion_item(root, named)),
+            ),
+            None => items.extend(completion_items_from_region(root, region)),
+        }
+    }
+    items.extend(list_all_libraries(root));
+
+    // A package is often visible in more than one way
+    let mut ids: FnvHashSet<EntityId> = FnvHashSet::default();
+    let mut overloaded: FnvHashSet<Designator> = FnvHashSet::default();
+    items.retain(|item| match item {
+        CompletionItem::Simple(ent) | CompletionItem::Instantiation(ent, _) => ids.insert(ent.id()),
+        CompletionItem::Overloaded(designator, _) => overloaded.insert(designator.clone()),
+        _ => true,
+    });
+    items
 }
 
 /// This is the most general-purpose completion provider.
@@ -33,6 +86,8 @@ struct CompletionSearcher<'a> {
     root: &'a DesignRoot,
     cursor: Position,
     completions: Vec<CompletionItem<'a>>,
+    /// Whether the cursor is in a design unit that was analysed
+    in_design: bool,
 }
 
 impl<'a> CompletionSearcher<'a> {
@@ -41,6 +96,7 @@ impl<'a> CompletionSearcher<'a> {
             root: design_root,
             cursor,
             completions: Vec::new(),
+            in_design: false,
         }
     }
 }
@@ -110,6 +166,7 @@ impl Searcher for CompletionSearcher<'_> {
         let Some(ent) = DesignEnt::from_any(self.root.get_ent(ent_id)) else {
             return Finished(Found);
         };
+        self.in_design = true;
         self.completions
             .extend(visible_entities_from(self.root, ent.kind()));
         NotFinished

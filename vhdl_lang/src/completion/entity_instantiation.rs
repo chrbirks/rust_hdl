@@ -98,7 +98,7 @@ end arch;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("begin").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let my_ent = root
             .search_reference(code.source(), code.s1("my_ent").start())
@@ -136,7 +136,7 @@ end arch;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s("is", 4).end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let my_ent = root
             .search_reference(code.source(), code.s1("my_ent").start())
@@ -199,7 +199,7 @@ end arch;
         let (root, diag) = builder.get_analyzed_root();
         check_no_diagnostics(&diag[..]);
         let cursor = code2.s1("begin").end();
-        let options = list_completion_options(&root, code2.source(), cursor);
+        let options = list_completion_options(&root, code2.source(), cursor, None);
 
         let my_ent2 = root
             .search_reference(code2.source(), code2.s1("my_ent2").start())
@@ -212,7 +212,7 @@ end arch;
             .unwrap();
 
         let cursor = code3.s1("begin").end();
-        let options = list_completion_options(&root, code3.source(), cursor);
+        let options = list_completion_options(&root, code3.source(), cursor, None);
 
         let my_ent2 = root
             .search_reference(code3.source(), code3.s1("my_ent2").start())
@@ -256,7 +256,7 @@ end arch;
         let (root, diag) = builder.get_analyzed_root();
         check_no_diagnostics(&diag[..]);
         let cursor = code2.s("begin", 1).end();
-        let options = list_completion_options(&root, code2.source(), cursor);
+        let options = list_completion_options(&root, code2.source(), cursor, None);
 
         let ent = root
             .search_reference(code1.source(), code1.s1("my_ent").start())
@@ -317,7 +317,7 @@ end arch1;
         let (root, diag) = builder.get_analyzed_root();
         check_no_diagnostics(&diag[..]);
         let cursor = code.s1("begin").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         for component in ["comp_A", "comp_B", "comp_C"] {
             let entity = root
@@ -353,7 +353,7 @@ end arch;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s("begin", 2).end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let my_ent = root
             .search_reference(code.source(), code.s1("my_ent").start())

@@ -223,7 +223,7 @@ mod tests {
         );
         let (root, _) = input.get_analyzed_root();
         let cursor = code.s1("generic map (").pos().end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         let ent = root
             .search_reference(code.source(), code.s1("B").start())
             .unwrap();
@@ -252,7 +252,7 @@ mod tests {
             .unwrap();
 
         let cursor = code.s1("port map (").pos().end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert!(options.contains(&CompletionItem::Formal(rst)));
         assert!(options.contains(&CompletionItem::Formal(dout)));
         assert_eq!(options.len(), 2);
@@ -261,7 +261,7 @@ mod tests {
             clk =>")
             .pos()
             .end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert!(options.contains(&CompletionItem::Simple(clk_signal)));
         assert!(options.contains(&CompletionItem::Simple(rst_signal)));
 
@@ -270,7 +270,7 @@ mod tests {
             clk => c")
             .pos()
             .end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert!(options.contains(&CompletionItem::Simple(clk_signal)));
         assert!(options.contains(&CompletionItem::Simple(rst_signal)));
     }
@@ -307,7 +307,7 @@ mod tests {
             .search_reference(code.source(), code.s1("type T").s1("T").start())
             .unwrap();
         let cursor = code.s1("generic map (").pos().end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert!(options.contains(&CompletionItem::Formal(bar_func)));
         assert!(options.contains(&CompletionItem::Formal(x)));
         assert!(options.contains(&CompletionItem::Formal(t)));
@@ -337,7 +337,7 @@ end arch;
         let (root, diag) = builder.get_analyzed_root();
         check_no_diagnostics(&diag);
         let cursor = code.s1("begin").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let ent1 = root
             .search_reference(code.source(), code.s1("foo").start())

@@ -754,11 +754,12 @@ impl Code {
     }
 
     pub fn design_file_diagnostics(&self, diagnostics: &mut dyn DiagnosticHandler) -> DesignFile {
-        let (file, new_diagnostics) = self.parse_ok(parse_design_file);
-        for diag in new_diagnostics {
-            diagnostics.push(diag)
-        }
-        file
+        // Unlike the other helpers, this reports what is no token
+        let parser = crate::VHDLParser {
+            symbols: self.symbols.clone(),
+            standard: self.standard,
+        };
+        parser.parse_design_source(&self.pos.source, diagnostics)
     }
 
     pub fn architecture_body(&self) -> ArchitectureBody {

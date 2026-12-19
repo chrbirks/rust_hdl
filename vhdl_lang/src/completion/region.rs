@@ -20,7 +20,7 @@ pub(crate) fn completion_items_from_region<'a>(
         .map(|entities| named_entities_to_completion_item(root, entities))
 }
 
-fn named_entities_to_completion_item<'a>(
+pub(crate) fn named_entities_to_completion_item<'a>(
     root: &'a DesignRoot,
     named_entities: &'a NamedEntities<'a>,
 ) -> CompletionItem<'a> {

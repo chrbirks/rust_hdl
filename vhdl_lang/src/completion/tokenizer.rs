@@ -41,7 +41,8 @@ pub(crate) fn tokenize_input(symbols: &Symbols, source: &Source, cursor: Positio
                 tokens.push(token);
             }
             Ok(None) => break,
-            Err(_) => return vec![],
+            // Text that is no token says nothing about the tokens around it
+            Err(_) => {}
         }
     }
     tokens

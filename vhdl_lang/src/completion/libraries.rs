@@ -27,7 +27,7 @@ mod tests {
         let code = Code::new("library ");
         let (root, _) = input.get_analyzed_root();
         let cursor = code.end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert_eq_unordered(
             &options,
             &[
@@ -45,7 +45,7 @@ mod tests {
         let code = Code::new("<< signal @");
         let (root, _) = input.get_analyzed_root();
         let cursor = code.end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert_eq_unordered(
             &options,
             &[

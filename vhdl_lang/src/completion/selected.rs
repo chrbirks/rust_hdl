@@ -72,7 +72,10 @@ fn completions_for_design<'a>(
 
 /// List the name of all primary units for a given library.
 /// If the library is non-resolvable, list an empty vector
-fn list_primaries_for_lib<'a>(root: &'a DesignRoot, lib: &Symbol) -> Vec<CompletionItem<'a>> {
+pub(crate) fn list_primaries_for_lib<'a>(
+    root: &'a DesignRoot,
+    lib: &Symbol,
+) -> Vec<CompletionItem<'a>> {
     let Some(lib) = root.get_lib(lib) else {
         return vec![];
     };
@@ -109,7 +112,7 @@ end foo;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("y.").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let ent1 = root
             .search_reference(code.source(), code.s1("abc").start())
@@ -140,7 +143,7 @@ end package x;
         );
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("use std.").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         assert_eq_unordered(
             &options,
             &[
@@ -163,7 +166,7 @@ end package x;
         );
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("use std.t").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
         // Note that the filtering only happens at client side
         assert_eq_unordered(
             &options,
@@ -190,7 +193,7 @@ end package x;
         );
         let (root, _) = input.get_analyzed_root();
         let cursor = code.s1("use std.env.").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         assert_eq_unordered(
             &options,
@@ -227,7 +230,7 @@ end foo;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("abc.").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let ent1 = root
             .search_reference(code.source(), code.s1("elem_a").start())
@@ -260,7 +263,7 @@ end foo;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("@libA.").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let ent1 = root
             .search_reference(code.source(), code.s1("foo").start())

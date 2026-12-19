@@ -113,7 +113,7 @@ end package;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("foo'").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let expected_options = [
             Type(Element),
@@ -154,7 +154,7 @@ end package;
 
         let (root, _) = builder.get_analyzed_root();
         let cursor = code.s1("foo'").end();
-        let options = list_completion_options(&root, code.source(), cursor);
+        let options = list_completion_options(&root, code.source(), cursor, None);
 
         let expected_options = [
             Type(Element),
