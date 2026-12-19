@@ -135,7 +135,10 @@ impl VHDLServer {
 
         InitializeResult {
             capabilities,
-            server_info: None,
+            server_info: Some(ServerInfo {
+                name: env!("CARGO_PKG_NAME").to_owned(),
+                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            }),
         }
     }
 
@@ -148,5 +151,27 @@ impl VHDLServer {
             Some(_) => ::std::process::exit(1),
             None => ::std::process::exit(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vhdl_server::tests::{setup_server, temp_root_uri};
+    use lsp_types::InitializeParams;
+
+    #[test]
+    fn server_reports_its_name_and_version() {
+        let (mock, mut server) = setup_server();
+        let (_tempdir, root_uri) = temp_root_uri();
+        mock.expect_error_contains("missing vhdl_ls.toml");
+        mock.expect_warning_contains("Without library mapping");
+        #[allow(deprecated)]
+        let result = server.initialize_request(InitializeParams {
+            root_uri: Some(root_uri),
+            ..Default::default()
+        });
+        let info = result.server_info.unwrap();
+        assert_eq!(info.name, "vhdl_ls");
+        assert_eq!(info.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     }
 }
