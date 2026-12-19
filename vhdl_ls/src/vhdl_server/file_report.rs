@@ -6,7 +6,7 @@
 
 //! Commands that report which files the running server analyzes, and why
 
-use crate::vhdl_server::VHDLServer;
+use crate::vhdl_server::{VHDLServer, ANONYMOUS_LIBRARY};
 use lsp_types::{ExecuteCommandParams, Url};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -25,9 +25,6 @@ pub const COMMANDS: [&str; 3] = [LIST_ANALYZED_FILES, LIST_EXCLUDED_FILES, EXPLA
 const CONFIG_CHANGED: &str = "The configuration on disk differs from the one that the running \
      server has loaded. The report reflects the loaded configuration; restart the server or \
      save vhdl_ls.toml again to reload it.";
-
-/// The library that files outside of the project are analyzed in
-const ANONYMOUS_LIBRARY: &str = "work";
 
 /// The argument of the `vhdl_ls.explainPath` command
 struct ExplainArgs {
@@ -403,14 +400,17 @@ impl VHDLServer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::rpc_channel::test_support::RpcMock;
     use crate::vhdl_server::tests::{
         expect_loaded_config_messages, initialize_server, setup_server, temp_root_uri,
         write_config, write_file,
     };
-    use lsp_types::{DidOpenTextDocumentParams, TextDocumentItem};
+    use lsp_types::{
+        DidCloseTextDocumentParams, DidOpenTextDocumentParams, TextDocumentIdentifier,
+        TextDocumentItem,
+    };
     use pretty_assertions::assert_eq;
     use std::rc::Rc;
 
@@ -420,17 +420,17 @@ lib.files = ['src/**/*.vhd', 'tb/*.vhd']
 lib.exclude = ['src/old/**/*.vhd']
 ";
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         _tempdir: tempfile::TempDir,
-        mock: Rc<RpcMock>,
-        server: VHDLServer,
-        root_uri: Url,
-        root: PathBuf,
+        pub mock: Rc<RpcMock>,
+        pub server: VHDLServer,
+        pub root_uri: Url,
+        pub root: PathBuf,
     }
 
     impl Fixture {
         /// A server that has loaded `CONFIG` with files in subfolders
-        fn new() -> Fixture {
+        pub fn new() -> Fixture {
             let (mock, server) = setup_server();
             let (tempdir, root_uri) = temp_root_uri();
             let root = root_uri.to_file_path().unwrap();
@@ -460,7 +460,7 @@ lib.exclude = ['src/old/**/*.vhd']
         }
 
         /// Write an entity that is named after the file
-        fn write(&self, file: &str) -> Url {
+        pub fn write(&self, file: &str) -> Url {
             let path = self.root.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let name = path.file_stem().unwrap().to_str().unwrap();
@@ -471,11 +471,50 @@ lib.exclude = ['src/old/**/*.vhd']
             )
         }
 
-        fn path(&self, file: &str) -> String {
+        pub fn path(&self, file: &str) -> String {
             self.root.join(file).to_str().unwrap().to_owned()
         }
 
-        fn run(&mut self, command: &str, arguments: Vec<Value>) -> Value {
+        pub fn uri(&self, file: &str) -> Url {
+            Url::from_file_path(self.root.join(file)).unwrap()
+        }
+
+        /// Open the file in the editor with the given text
+        pub fn open(&mut self, file: &str, text: &str) {
+            self.server
+                .text_document_did_open_notification(&DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: self.uri(file),
+                        language_id: "vhdl".to_owned(),
+                        version: 0,
+                        text: text.to_owned(),
+                    },
+                });
+        }
+
+        pub fn close(&mut self, file: &str) {
+            self.server
+                .text_document_did_close_notification(&DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier {
+                        uri: self.uri(file),
+                    },
+                });
+        }
+
+        /// The first line of the file as the server holds it
+        pub fn first_line(&self, file: &str) -> Option<String> {
+            let source = self.server.project.get_source(&self.root.join(file))?;
+            let contents = source.contents();
+            Some(
+                contents
+                    .get_line(0)
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_owned(),
+            )
+        }
+
+        pub fn run(&mut self, command: &str, arguments: Vec<Value>) -> Value {
             let params = ExecuteCommandParams {
                 command: command.to_owned(),
                 arguments,
@@ -484,17 +523,17 @@ lib.exclude = ['src/old/**/*.vhd']
             self.server.execute_command(&params).unwrap()
         }
 
-        fn explain(&mut self, file: &str) -> Value {
+        pub fn explain(&mut self, file: &str) -> Value {
             let path = self.path(file);
             self.run(EXPLAIN_PATH, vec![json!(path)])
         }
     }
 
-    fn text(result: &Value) -> &str {
+    pub(crate) fn text(result: &Value) -> &str {
         result["text"].as_str().unwrap()
     }
 
-    fn names(files: &Value) -> Vec<String> {
+    pub(crate) fn names(files: &Value) -> Vec<String> {
         let name = |file: &Value| {
             let path = file.get("path").unwrap_or(file).as_str().unwrap();
             let name = Path::new(path).file_name().unwrap();
@@ -773,18 +812,9 @@ lib.exclude = ['src/sub/**/*.vhd']
     #[test]
     fn opened_file_outside_of_the_project() {
         let mut fx = Fixture::new();
-        let uri = Url::from_file_path(fx.root.join("doc/notes.vhd")).unwrap();
         fx.mock
             .expect_warning_contains("is not part of the project");
-        fx.server
-            .text_document_did_open_notification(&DidOpenTextDocumentParams {
-                text_document: TextDocumentItem {
-                    uri,
-                    language_id: "vhdl".to_owned(),
-                    version: 0,
-                    text: "entity notes is\nend entity;\n".to_owned(),
-                },
-            });
+        fx.open("doc/notes.vhd", "entity notes is\nend entity;\n");
 
         let result = fx.explain("doc/notes.vhd");
         let file = &result["file"];

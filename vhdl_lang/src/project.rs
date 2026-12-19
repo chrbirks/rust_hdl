@@ -232,6 +232,20 @@ impl Project {
             .insert(source.file_path().to_owned(), source_file);
     }
 
+    /// Drop the files for which `keep` is false
+    pub fn retain_sources(&mut self, keep: impl Fn(&Path) -> bool) {
+        let root = &mut self.root;
+        self.files.retain(|file_name, source_file| {
+            if keep(file_name) {
+                return true;
+            }
+            for library_name in source_file.library_names.iter() {
+                root.remove_source(library_name.clone(), &source_file.source);
+            }
+            false
+        });
+    }
+
     pub fn analyse(&mut self) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
 
@@ -455,6 +469,31 @@ lib.files = ['file.vhd']
         let mut project = Project::from_config(config, &mut messages);
         assert_eq!(messages, vec![]);
         check_no_diagnostics(&project.analyse());
+    }
+
+    #[test]
+    fn dropped_sources_are_no_longer_analyzed() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = root.path().join("pkg.vhd");
+        std::fs::write(&pkg, "package pkg is\nend package;\n").unwrap();
+        std::fs::write(
+            root.path().join("ent.vhd"),
+            "use work.pkg.all;\n\nentity ent is\nend entity;\n",
+        )
+        .unwrap();
+
+        let config = Config::from_str("[libraries]\nlib.files = ['*.vhd']\n", root.path()).unwrap();
+        let mut messages = Vec::new();
+        let mut project = Project::from_config(config, &mut messages);
+        assert_eq!(messages, vec![]);
+        check_no_diagnostics(&project.analyse());
+
+        project.retain_sources(|file_name| file_name != pkg);
+        assert!(project.get_source(&pkg).is_none());
+        assert_eq!(project.files().count(), 1);
+        let diagnostics = project.analyse();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, ErrorCode::Unresolved);
     }
 
     #[test]

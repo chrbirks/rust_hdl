@@ -15,7 +15,7 @@ mod workspace;
 
 use lsp_types::*;
 
-use fnv::FnvHashMap;
+use fnv::{FnvHashMap, FnvHashSet};
 use vhdl_lang::ast::ObjectClass;
 
 use crate::rpc_channel::SharedRpcChannel;
@@ -25,8 +25,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use vhdl_lang::{
     AnyEntKind, Case, Concurrent, Config, EntHierarchy, EntRef, Message, MessageHandler, Object,
-    Overloaded, Project, SeverityMap, SrcPos, Token, Type, VHDLStandard,
+    Overloaded, Project, SeverityMap, Source, SrcPos, Token, Type, VHDLStandard,
 };
+
+/// The library that files outside of the project are analyzed in
+const ANONYMOUS_LIBRARY: &str = "work";
 
 /// Defines how the language server handles files
 /// that are not part of the `vhdl_ls.toml` project settings file.
@@ -64,6 +67,8 @@ pub struct VHDLServer {
     // To have well defined unit tests that are not affected by environment
     use_external_config: bool,
     project: Project,
+    /// The files that the editor has open and that the project holds
+    open_documents: FnvHashSet<PathBuf>,
     diagnostic_cache: FnvHashMap<Url, Vec<vhdl_lang::Diagnostic>>,
     semantic_token_cache: FnvHashMap<Url, Vec<semantic_tokens::CachedToken>>,
     init_params: Option<InitializeParams>,
@@ -80,6 +85,7 @@ impl VHDLServer {
             settings,
             use_external_config: true,
             project: Project::new(VHDLStandard::default()),
+            open_documents: FnvHashSet::default(),
             diagnostic_cache: FnvHashMap::default(),
             semantic_token_cache: FnvHashMap::default(),
             init_params: None,
@@ -97,6 +103,7 @@ impl VHDLServer {
             settings: Default::default(),
             use_external_config,
             project: Project::new(VHDLStandard::default()),
+            open_documents: Default::default(),
             diagnostic_cache: Default::default(),
             semantic_token_cache: Default::default(),
             init_params: None,
@@ -322,6 +329,12 @@ impl VHDLServer {
                     .collect(),
             ))
         }
+    }
+
+    /// Whether the file is analyzed without being listed by the configuration
+    fn is_non_project_file(&self, source: &Source) -> bool {
+        let libraries = self.project.library_mapping_of(source);
+        libraries.len() == 1 && libraries[0].name_utf8() == ANONYMOUS_LIBRARY
     }
 
     fn message_filter(&self) -> MessageFilter {

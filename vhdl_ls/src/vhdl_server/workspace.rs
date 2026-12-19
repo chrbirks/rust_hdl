@@ -1,13 +1,15 @@
-use crate::vhdl_server::{srcpos_to_location, to_symbol_kind, uri_to_file_name, VHDLServer};
+use crate::vhdl_server::{
+    srcpos_to_location, to_symbol_kind, uri_to_file_name, NonProjectFileHandling, VHDLServer,
+};
 use fuzzy_matcher::FuzzyMatcher;
 use lsp_types::{
     CreateFilesParams, DeleteFilesParams, DidChangeWatchedFilesParams, OneOf, RenameFilesParams,
-    WorkspaceSymbol, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    Url, WorkspaceSymbol, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use vhdl_lang::ast::Designator;
-use vhdl_lang::{EntRef, Message};
+use vhdl_lang::{EntRef, Message, Source};
 
 impl VHDLServer {
     pub fn workspace_did_change_watched_files(&mut self, params: &DidChangeWatchedFilesParams) {
@@ -104,14 +106,53 @@ impl VHDLServer {
             .collect()
     }
 
-    fn reload_project(&mut self) {
+    /// Load the configuration and the files again.
+    /// Files are read from disk, except those that the editor has open.
+    pub(crate) fn reload_project(&mut self) {
         let config = self.load_config();
         self.severity_map = *config.severities();
         self.case_transform = config.preferred_case();
 
+        let open_documents = &self.open_documents;
+        self.project
+            .retain_sources(|file_name| open_documents.contains(file_name));
         self.project
             .update_config(config, &mut self.message_filter());
+        self.restore_open_non_project_files();
+        self.semantic_token_cache.clear();
         self.publish_diagnostics();
+    }
+
+    /// Open files that the configuration does not list are left without a library
+    fn restore_open_non_project_files(&mut self) {
+        let unmapped: Vec<Source> = self
+            .open_documents
+            .iter()
+            .filter_map(|file_name| self.project.get_source(file_name))
+            .filter(|source| self.project.library_mapping_of(source).is_empty())
+            .collect();
+        for source in unmapped {
+            self.project
+                .retain_sources(|file_name| file_name != source.file_name());
+            match self.settings.non_project_file_handling {
+                NonProjectFileHandling::Analyze => self.project.update_source(&source),
+                NonProjectFileHandling::Ignore => {
+                    self.open_documents.remove(source.file_name());
+                }
+            }
+        }
+    }
+
+    /// The editor no longer has these files open under their old names
+    fn forget_open_documents<'a>(&mut self, uris: impl Iterator<Item = &'a str>) {
+        for uri in uris {
+            let source = Url::parse(uri)
+                .ok()
+                .and_then(|uri| self.project.get_source(&uri_to_file_name(&uri)));
+            if let Some(source) = source {
+                self.open_documents.remove(source.file_name());
+            }
+        }
     }
 
     pub fn workspace_did_create_files(&mut self, params: &CreateFilesParams) {
@@ -129,6 +170,7 @@ impl VHDLServer {
             params.files
         )));
 
+        self.forget_open_documents(params.files.iter().map(|file| file.old_uri.as_str()));
         self.reload_project();
     }
 
@@ -138,6 +180,199 @@ impl VHDLServer {
             params.files
         )));
 
+        self.forget_open_documents(params.files.iter().map(|file| file.uri.as_str()));
         self.reload_project();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vhdl_server::file_report::tests::Fixture;
+    use lsp_types::{
+        DeleteFilesParams, FileDelete, FileRename, PublishDiagnosticsParams, RenameFilesParams,
+    };
+    use serde_json::json;
+
+    const NOTES: &str = "entity notes is\nend entity;\n";
+    const EDITED: &str = "entity edited is\nend entity;\n";
+    const BROKEN: &str = "entity broken is\nend entity other;\n";
+
+    /// Expects the messages of a reload; expectations on diagnostics follow
+    fn expect_reload(fx: &Fixture) {
+        fx.mock.expect_message_contains("Loaded workspace root");
+    }
+
+    fn reload(fx: &mut Fixture) {
+        fx.server.reload_project();
+    }
+
+    fn expect_diagnostic(fx: &Fixture, message: &str) {
+        fx.mock
+            .expect_notification_contains("textDocument/publishDiagnostics", message);
+    }
+
+    fn expect_no_diagnostics(fx: &Fixture, file: &str) {
+        fx.mock.expect_notification(
+            "textDocument/publishDiagnostics",
+            PublishDiagnosticsParams {
+                uri: fx.uri(file),
+                diagnostics: vec![],
+                version: None,
+            },
+        );
+    }
+
+    fn write(fx: &Fixture, file: &str, contents: &str) {
+        std::fs::write(fx.root.join(file), contents).unwrap();
+    }
+
+    fn remove(fx: &Fixture, file: &str) {
+        std::fs::remove_file(fx.root.join(file)).unwrap();
+    }
+
+    fn is_loaded(fx: &mut Fixture, file: &str) -> bool {
+        fx.explain(file)["file"]["loaded"] == true
+    }
+
+    #[test]
+    fn reload_reads_files_from_disk() {
+        let mut fx = Fixture::new();
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity top is");
+
+        write(&fx, "src/top.vhd", BROKEN);
+        expect_reload(&fx);
+        expect_diagnostic(&fx, "End identifier mismatch");
+        reload(&mut fx);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity broken is");
+
+        fx.write("src/top.vhd");
+        expect_reload(&fx);
+        expect_no_diagnostics(&fx, "src/top.vhd");
+        reload(&mut fx);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity top is");
+    }
+
+    #[test]
+    fn reload_keeps_the_text_of_open_files() {
+        let mut fx = Fixture::new();
+        fx.open("src/top.vhd", EDITED);
+        write(&fx, "src/top.vhd", BROKEN);
+        write(&fx, "tb/tb_top.vhd", NOTES);
+
+        expect_reload(&fx);
+        reload(&mut fx);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity edited is");
+        assert_eq!(fx.first_line("tb/tb_top.vhd").unwrap(), "entity notes is");
+        assert_eq!(
+            fx.explain("src/top.vhd")["file"]["loaded_libraries"],
+            json!(["lib"])
+        );
+    }
+
+    #[test]
+    fn reload_loads_new_files_and_drops_removed_files() {
+        let mut fx = Fixture::new();
+        write(&fx, "src/sub/deep/leaf.vhd", BROKEN);
+        expect_reload(&fx);
+        expect_diagnostic(&fx, "End identifier mismatch");
+        reload(&mut fx);
+
+        fx.write("src/sub/added.vhd");
+        remove(&fx, "src/sub/deep/leaf.vhd");
+        expect_reload(&fx);
+        expect_no_diagnostics(&fx, "src/sub/deep/leaf.vhd");
+        reload(&mut fx);
+
+        assert!(is_loaded(&mut fx, "src/sub/added.vhd"));
+        assert!(!is_loaded(&mut fx, "src/sub/deep/leaf.vhd"));
+        assert!(fx.first_line("src/sub/deep/leaf.vhd").is_none());
+    }
+
+    #[test]
+    fn opened_file_outside_of_the_project_survives_a_reload() {
+        let mut fx = Fixture::new();
+        fx.mock
+            .expect_warning_contains("is not part of the project");
+        fx.open("doc/notes.vhd", NOTES);
+
+        expect_reload(&fx);
+        reload(&mut fx);
+
+        let file = &fx.explain("doc/notes.vhd")["file"];
+        assert_eq!(file["loaded_libraries"], json!(["work"]));
+    }
+
+    #[test]
+    fn closing_a_file_restores_the_contents_on_disk() {
+        let mut fx = Fixture::new();
+        expect_diagnostic(&fx, "End identifier mismatch");
+        fx.open("src/top.vhd", BROKEN);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity broken is");
+
+        expect_no_diagnostics(&fx, "src/top.vhd");
+        fx.close("src/top.vhd");
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity top is");
+
+        // Closed files follow the disk again
+        write(&fx, "src/top.vhd", EDITED);
+        expect_reload(&fx);
+        // Files that had diagnostics are published again without any
+        expect_no_diagnostics(&fx, "src/top.vhd");
+        reload(&mut fx);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity edited is");
+    }
+
+    #[test]
+    fn closing_a_file_outside_of_the_project_drops_it() {
+        let mut fx = Fixture::new();
+        fx.mock
+            .expect_warning_contains("is not part of the project");
+        expect_diagnostic(&fx, "End identifier mismatch");
+        fx.open("doc/notes.vhd", BROKEN);
+        assert!(is_loaded(&mut fx, "doc/notes.vhd"));
+
+        expect_no_diagnostics(&fx, "doc/notes.vhd");
+        fx.close("doc/notes.vhd");
+        assert!(!is_loaded(&mut fx, "doc/notes.vhd"));
+    }
+
+    #[test]
+    fn closing_a_file_that_was_removed_drops_it() {
+        let mut fx = Fixture::new();
+        fx.open("src/top.vhd", EDITED);
+        remove(&fx, "src/top.vhd");
+
+        fx.mock.expect_message_contains("Loaded workspace root");
+        fx.close("src/top.vhd");
+        assert!(!is_loaded(&mut fx, "src/top.vhd"));
+    }
+
+    #[test]
+    fn renamed_and_deleted_files_are_no_longer_open() {
+        let mut fx = Fixture::new();
+        fx.open("src/top.vhd", EDITED);
+        fx.open("src/sub/deep/leaf.vhd", NOTES);
+        std::fs::rename(fx.root.join("src/top.vhd"), fx.root.join("src/moved.vhd")).unwrap();
+        remove(&fx, "src/sub/deep/leaf.vhd");
+
+        fx.mock.expect_message_contains("Renamed files");
+        fx.mock.expect_message_contains("Loaded workspace root");
+        fx.server.workspace_did_rename_files(&RenameFilesParams {
+            files: vec![FileRename {
+                old_uri: fx.uri("src/top.vhd").to_string(),
+                new_uri: fx.uri("src/moved.vhd").to_string(),
+            }],
+        });
+        assert!(!is_loaded(&mut fx, "src/top.vhd"));
+        assert_eq!(fx.first_line("src/moved.vhd").unwrap(), "entity top is");
+
+        fx.mock.expect_message_contains("Deleted files");
+        fx.mock.expect_message_contains("Loaded workspace root");
+        fx.server.workspace_did_delete_files(&DeleteFilesParams {
+            files: vec![FileDelete {
+                uri: fx.uri("src/sub/deep/leaf.vhd").to_string(),
+            }],
+        });
+        assert!(!is_loaded(&mut fx, "src/sub/deep/leaf.vhd"));
     }
 }

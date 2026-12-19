@@ -3,9 +3,10 @@ use crate::vhdl_server::{
     NonProjectFileHandling, VHDLServer,
 };
 use lsp_types::{
-    DidChangeTextDocumentParams, DidOpenTextDocumentParams, DocumentHighlight,
-    DocumentHighlightKind, GotoDefinitionResponse, Hover, HoverContents, LanguageString, Location,
-    MarkedString, ReferenceParams, TextDocumentItem, TextDocumentPositionParams,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentHighlight, DocumentHighlightKind, GotoDefinitionResponse, Hover, HoverContents,
+    LanguageString, Location, MarkedString, ReferenceParams, TextDocumentItem,
+    TextDocumentPositionParams,
 };
 use vhdl_lang::{Message, Source};
 
@@ -16,6 +17,7 @@ impl VHDLServer {
         if let Some(source) = self.project.get_source(&file_name) {
             source.change(None, text);
             self.project.update_source(&source);
+            self.open_documents.insert(source.file_name().to_owned());
             // Clear all cached semantic tokens: cross-file references mean a
             // change in one file can affect resolved entities in other files.
             self.semantic_token_cache.clear();
@@ -28,13 +30,38 @@ impl VHDLServer {
                         "Opening file {} that is not part of the project",
                         file_name.to_string_lossy()
                     )));
-                    self.project
-                        .update_source(&Source::inline(&file_name, text));
+                    let source = Source::inline(&file_name, text);
+                    self.project.update_source(&source);
+                    self.open_documents.insert(source.file_name().to_owned());
                     self.semantic_token_cache.clear();
                     self.publish_diagnostics();
                 }
             }
         }
+    }
+
+    /// The editor no longer holds the file, so that the file on disk applies again
+    pub fn text_document_did_close_notification(&mut self, params: &DidCloseTextDocumentParams) {
+        let file_name = uri_to_file_name(&params.text_document.uri);
+        let Some(source) = self.project.get_source(&file_name) else {
+            return;
+        };
+        if !self.open_documents.remove(source.file_name()) {
+            return;
+        }
+        if self.is_non_project_file(&source) {
+            self.project
+                .retain_sources(|file_name| file_name != source.file_name());
+        } else {
+            match Source::from_latin1_file(source.file_name()) {
+                Ok(on_disk) if same_contents(&on_disk, &source) => return,
+                Ok(on_disk) => self.project.update_source(&on_disk),
+                // The file is gone
+                Err(_) => return self.reload_project(),
+            }
+        }
+        self.semantic_token_cache.clear();
+        self.publish_diagnostics();
     }
 
     pub fn text_document_did_change_notification(&mut self, params: &DidChangeTextDocumentParams) {
@@ -182,4 +209,10 @@ impl VHDLServer {
                 .collect(),
         )
     }
+}
+
+fn same_contents(left: &Source, right: &Source) -> bool {
+    let (left, right) = (left.contents(), right.contents());
+    left.num_lines() == right.num_lines()
+        && (0..left.num_lines()).all(|line| left.get_line(line) == right.get_line(line))
 }
