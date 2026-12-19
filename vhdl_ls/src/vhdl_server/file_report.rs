@@ -18,11 +18,18 @@ pub const LIST_ANALYZED_FILES: &str = "vhdl_ls.listAnalyzedFiles";
 pub const LIST_EXCLUDED_FILES: &str = "vhdl_ls.listExcludedFiles";
 pub const EXPLAIN_PATH: &str = "vhdl_ls.explainPath";
 
-pub const COMMANDS: [&str; 3] = [LIST_ANALYZED_FILES, LIST_EXCLUDED_FILES, EXPLAIN_PATH];
+pub const RELOAD_PROJECT: &str = "vhdl_ls.reloadProject";
+
+pub const COMMANDS: [&str; 4] = [
+    LIST_ANALYZED_FILES,
+    LIST_EXCLUDED_FILES,
+    EXPLAIN_PATH,
+    RELOAD_PROJECT,
+];
 
 const CONFIG_CHANGED: &str = "The configuration on disk differs from the one that the running \
-     server has loaded. The report reflects the loaded configuration; restart the server or \
-     save vhdl_ls.toml again to reload it.";
+     server has loaded. The report reflects the loaded configuration; run the command \
+     vhdl_ls.reloadProject or restart the server to load it.";
 
 /// The argument of the `vhdl_ls.explainPath` command
 struct ExplainArgs {
@@ -157,7 +164,8 @@ impl<'a> LiveState<'a> {
             FileStatus::Analyzed { libraries, .. } if !is_project_file => {
                 stale.push(
                     "the loaded configuration includes this file, but it was not there or not \
-                     readable when the server loaded the project; restart the server to load it"
+                     readable when the server loaded the project; run the command \
+                     vhdl_ls.reloadProject or restart the server to load it"
                         .to_owned(),
                 );
                 report.status = FileStatus::LoadFailed { libraries };
@@ -166,7 +174,8 @@ impl<'a> LiveState<'a> {
                 if is_project_file && !status.is_analyzed() {
                     stale.push(format!(
                         "the running server still analyzes this file, although it is now {}; \
-                         files or folders have changed since the server loaded the project",
+                         files or folders have changed since the server loaded the project. \
+                         Run the command vhdl_ls.reloadProject to follow them",
                         status_name(&status)
                     ));
                 }
@@ -334,6 +343,17 @@ impl<'a> LiveState<'a> {
 }
 
 impl VHDLServer {
+    /// Load the configuration and the files again, for what the client does not watch
+    fn reload_project_command(&mut self) -> Value {
+        self.reload_project();
+        let files = self.project.files().count();
+        json!({
+            "command": RELOAD_PROJECT,
+            "files": files,
+            "text": format!("Reloaded the project: {files} files are loaded.\n"),
+        })
+    }
+
     /// The path is a string or an object with `path` or `uri`, and optionally `extensions`.
     /// A path may be a `file://` URI; a relative path is relative to the workspace root.
     fn explain_args(&self, arguments: &[Value]) -> Result<ExplainArgs, String> {
@@ -368,6 +388,9 @@ impl VHDLServer {
     /// Returns an object with the report as data and as readable `text`,
     /// or with `error` if the command cannot be executed.
     pub fn execute_command(&mut self, params: &ExecuteCommandParams) -> Option<Value> {
+        if params.command == RELOAD_PROJECT {
+            return Some(self.reload_project_command());
+        }
         let state = LiveState::new(self);
         let result = match params.command.as_str() {
             LIST_ANALYZED_FILES => Ok(state.list_analyzed()),
@@ -543,7 +566,12 @@ lib.exclude = ['src/old/**/*.vhd']
                 .execute_command_provider
                 .unwrap()
                 .commands,
-            vec![LIST_ANALYZED_FILES, LIST_EXCLUDED_FILES, EXPLAIN_PATH]
+            vec![
+                LIST_ANALYZED_FILES,
+                LIST_EXCLUDED_FILES,
+                EXPLAIN_PATH,
+                RELOAD_PROJECT
+            ]
         );
     }
 
@@ -762,7 +790,7 @@ lib.exclude = ['src/sub/**/*.vhd']
         assert!(file["stale"][0]
             .as_str()
             .unwrap()
-            .contains("restart the server"));
+            .contains("vhdl_ls.reloadProject"));
         assert!(text(&result).contains("new.vhd: included, but not loaded"));
 
         let result = fx.run(LIST_ANALYZED_FILES, vec![]);
@@ -776,6 +804,33 @@ lib.exclude = ['src/sub/**/*.vhd']
         let result = fx.run(EXPLAIN_PATH, vec![json!("src")]);
         assert_eq!(result["folder"]["analyzed"], 2);
         assert_eq!(names(&result["folder"]["unlisted"]), vec!["new.vhd"]);
+    }
+
+    #[test]
+    fn reload_command_follows_the_files_on_disk() {
+        let mut fx = Fixture::new();
+        fx.write("src/sub/added.vhd");
+        std::fs::remove_file(fx.root.join("src/sub/deep/leaf.vhd")).unwrap();
+        std::fs::write(
+            fx.root.join("src/top.vhd"),
+            "entity changed is\nend entity;\n",
+        )
+        .unwrap();
+
+        fx.mock.expect_message_contains("Loaded workspace root");
+        let result = fx.run(RELOAD_PROJECT, vec![]);
+        assert_eq!(result["command"], RELOAD_PROJECT);
+        assert_eq!(result["files"], 3);
+        assert_eq!(text(&result), "Reloaded the project: 3 files are loaded.\n");
+
+        let file = &fx.explain("src/sub/added.vhd")["file"];
+        assert_eq!(file["status"], "analyzed");
+        assert_eq!(file["loaded"], true);
+        assert_eq!(file["stale"], json!([]));
+        let file = &fx.explain("src/sub/deep/leaf.vhd")["file"];
+        assert_eq!(file["status"], "missing");
+        assert_eq!(file["loaded"], false);
+        assert_eq!(fx.first_line("src/top.vhd").unwrap(), "entity changed is");
     }
 
     #[test]

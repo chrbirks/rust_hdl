@@ -16,6 +16,7 @@
 ;;   M-x vhdl-ls-explain-directory  files that are neither analyzed nor excluded
 ;;   M-x vhdl-ls-list-analyzed-files
 ;;   M-x vhdl-ls-list-excluded-files
+;;   M-x vhdl-ls-reload-project     load the configuration and all files again
 ;;
 ;; The server also reports when vhdl_ls.toml has changed on disk since it
 ;; was loaded, and when files were added or removed since then.
@@ -23,6 +24,7 @@
 ;;; Code:
 
 (require 'jsonrpc)
+(require 'subr-x)
 
 (declare-function eglot-current-server "eglot")
 (declare-function lsp-request "lsp-mode")
@@ -108,6 +110,18 @@ The file extensions to look for are `vhdl-ls-files-extensions'."
   "List the files that the configuration of vhdl_ls excludes, with the patterns."
   (interactive)
   (vhdl-ls-files--show (vhdl-ls-files--request "vhdl_ls.listExcludedFiles")))
+
+;;;###autoload
+(defun vhdl-ls-reload-project ()
+  "Make vhdl_ls load its configuration and all files from disk again.
+Files that are open in the editor keep their buffer text.  Use this
+for changes that the server is not told about, such as files outside
+of the workspace folder."
+  (interactive)
+  (message "%s"
+           (string-trim
+            (vhdl-ls-files--get
+             (vhdl-ls-files--request "vhdl_ls.reloadProject") "text"))))
 
 (provide 'vhdl-ls-files)
 

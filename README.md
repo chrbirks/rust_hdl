@@ -208,9 +208,18 @@ running server has loaded, the server offers the same reports as `workspace/exec
 | `vhdl_ls.listAnalyzedFiles` | none                                                               |
 | `vhdl_ls.listExcludedFiles` | none                                                               |
 | `vhdl_ls.explainPath`       | a path or `file://` URI, or `{"path": ..., "extensions": [...]}`    |
+| `vhdl_ls.reloadProject`     | none                                                               |
 
-Each command returns an object with the report as data and as readable `text`. In addition to the command line, the
-server reports when its state is out of date:
+Each command returns an object with the report as data and as readable `text`.
+
+The server follows the files on disk if the client supports watching files: it asks the client to watch `vhdl_ls.toml`
+and all `.vhd` and `.vhdl` files. A file that changes or disappears is updated, and a new file that a library includes
+reloads the project. Files that are open in the editor keep the text of the editor until they are closed. What the
+client does not watch is not followed, typically files outside of the workspace folder, folders that the client ignores,
+files with other extensions and the configuration files outside of the workspace. `vhdl_ls.reloadProject` loads the
+configuration and all files from disk again for those cases.
+
+In addition to the command line, the reports say when the state of the server is out of date:
 
 - `config_changed` is true if a configuration file has changed on disk since the server loaded it. The report reflects
   the loaded configuration; `on_disk` holds the status of a file after a reload.
@@ -229,6 +238,7 @@ for both `eglot` and `lsp-mode`:
 ;; M-x vhdl-ls-explain-directory   files in a folder that are neither analyzed nor excluded
 ;; M-x vhdl-ls-list-analyzed-files
 ;; M-x vhdl-ls-list-excluded-files
+;; M-x vhdl-ls-reload-project      load the configuration and all files from disk again
 ```
 
 Call them from a buffer that is connected to `vhdl_ls`.
