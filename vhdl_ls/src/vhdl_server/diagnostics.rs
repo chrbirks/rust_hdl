@@ -1,11 +1,11 @@
 use crate::vhdl_server::{file_name_to_uri, to_lsp_range, VHDLServer};
 use fnv::FnvHashMap;
 use lsp_types::{
-    DiagnosticRelatedInformation, DiagnosticSeverity, Location, NumberOrString,
+    DiagnosticRelatedInformation, DiagnosticSeverity, DiagnosticTag, Location, NumberOrString,
     PublishDiagnosticsParams, Url,
 };
 use std::collections::hash_map::Entry;
-use vhdl_lang::{Diagnostic, Severity, SeverityMap};
+use vhdl_lang::{Diagnostic, ErrorCode, Severity, SeverityMap};
 
 impl VHDLServer {
     pub fn publish_diagnostics(&mut self) {
@@ -15,6 +15,7 @@ impl VHDLServer {
             return;
         }
 
+        let tag_unnecessary = self.client_supports_unnecessary_tag();
         let supports_related_information = self.client_supports_related_information();
         let diagnostics = {
             if supports_related_information {
@@ -45,7 +46,9 @@ impl VHDLServer {
             if &new_diagnostics != cached_diagnostics {
                 let lsp_diagnostics = new_diagnostics
                     .iter()
-                    .filter_map(|diag| to_lsp_diagnostic(diag.clone(), &self.severity_map))
+                    .filter_map(|diag| {
+                        to_lsp_diagnostic(diag.clone(), &self.severity_map, tag_unnecessary)
+                    })
                     .collect();
                 let publish_diagnostics = PublishDiagnosticsParams {
                     uri: file_uri.clone(),
@@ -65,7 +68,9 @@ impl VHDLServer {
         for (file_uri, diagnostics) in by_uri {
             let lsp_diagnostics = diagnostics
                 .iter()
-                .filter_map(|diag| to_lsp_diagnostic(diag.clone(), &self.severity_map))
+                .filter_map(|diag| {
+                    to_lsp_diagnostic(diag.clone(), &self.severity_map, tag_unnecessary)
+                })
                 .collect();
             let publish_diagnostics = PublishDiagnosticsParams {
                 uri: file_uri.clone(),
@@ -108,6 +113,7 @@ fn flatten_related(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
 fn to_lsp_diagnostic(
     diagnostic: Diagnostic,
     severity_map: &SeverityMap,
+    tag_unnecessary: bool,
 ) -> Option<lsp_types::Diagnostic> {
     let severity = match severity_map[diagnostic.code]? {
         Severity::Error => DiagnosticSeverity::ERROR,
@@ -133,6 +139,12 @@ fn to_lsp_diagnostic(
         None
     };
 
+    // Code that can be removed without changing the design
+    let is_unnecessary = matches!(
+        diagnostic.code,
+        ErrorCode::Unused | ErrorCode::UnnecessaryWorkLibrary
+    );
+
     Some(lsp_types::Diagnostic {
         range: to_lsp_range(diagnostic.pos.range()),
         severity: Some(severity),
@@ -140,6 +152,7 @@ fn to_lsp_diagnostic(
         source: Some("vhdl ls".to_owned()),
         message: diagnostic.message,
         related_information,
+        tags: (tag_unnecessary && is_unnecessary).then(|| vec![DiagnosticTag::UNNECESSARY]),
         ..Default::default()
     })
 }
@@ -156,6 +169,72 @@ pub mod tests {
         VersionedTextDocumentIdentifier,
     };
     use regex::Regex;
+
+    use super::{to_lsp_diagnostic, DiagnosticTag};
+    use lsp_types::{
+        ClientCapabilities, InitializeParams, PublishDiagnosticsClientCapabilities, TagSupport,
+        TextDocumentClientCapabilities,
+    };
+    use std::path::Path;
+    use vhdl_lang::{Diagnostic, ErrorCode, SeverityMap, Source};
+
+    fn tags_of(code: ErrorCode, tag_unnecessary: bool) -> Option<Vec<DiagnosticTag>> {
+        let source = Source::inline(Path::new("file.vhd"), "signal unused : bit;");
+        let pos = source.pos(
+            vhdl_lang::Position::new(0, 7),
+            vhdl_lang::Position::new(0, 13),
+        );
+        let diagnostic = Diagnostic::new(pos, "message", code);
+        to_lsp_diagnostic(diagnostic, &SeverityMap::default(), tag_unnecessary)
+            .unwrap()
+            .tags
+    }
+
+    #[test]
+    fn code_that_can_be_removed_is_tagged_as_unnecessary() {
+        let unnecessary = Some(vec![DiagnosticTag::UNNECESSARY]);
+        assert_eq!(tags_of(ErrorCode::Unused, true), unnecessary);
+        assert_eq!(
+            tags_of(ErrorCode::UnnecessaryWorkLibrary, true),
+            unnecessary
+        );
+        assert_eq!(tags_of(ErrorCode::NeverRead, true), None);
+        assert_eq!(tags_of(ErrorCode::Unresolved, true), None);
+        // The client does not render the tag
+        assert_eq!(tags_of(ErrorCode::Unused, false), None);
+    }
+
+    #[test]
+    fn tags_depend_on_the_client() {
+        let client = |tags: Option<Vec<DiagnosticTag>>| {
+            let (mock, mut server) = setup_server();
+            let (_tempdir, root_uri) = temp_root_uri();
+            mock.expect_error_contains("missing vhdl_ls.toml");
+            mock.expect_warning_contains("Without library mapping");
+            #[allow(deprecated)]
+            server.initialize_request(InitializeParams {
+                root_uri: Some(root_uri),
+                capabilities: ClientCapabilities {
+                    text_document: Some(TextDocumentClientCapabilities {
+                        publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
+                            tag_support: tags.map(|value_set| TagSupport { value_set }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            server.client_supports_unnecessary_tag()
+        };
+        assert!(client(Some(vec![
+            DiagnosticTag::UNNECESSARY,
+            DiagnosticTag::DEPRECATED
+        ])));
+        assert!(!client(Some(vec![DiagnosticTag::DEPRECATED])));
+        assert!(!client(None));
+    }
 
     #[test]
     fn only_send_diagnostics_once() {

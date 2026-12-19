@@ -30,7 +30,7 @@ mod standard;
 
 pub use crate::config::{Case, Config, LibraryConfig, ResolvedFiles};
 pub use crate::data::{
-    Diagnostic, Latin1String, Message, MessageHandler, MessagePrinter, MessageType,
+    Diagnostic, ErrorCode, Latin1String, Message, MessageHandler, MessagePrinter, MessageType,
     NullDiagnostics, NullMessages, Position, Range, Severity, SeverityMap, Source, SrcPos,
 };
 pub use crate::file_inventory::{

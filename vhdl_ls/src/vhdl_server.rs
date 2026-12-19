@@ -218,6 +218,26 @@ impl VHDLServer {
         try_fun().unwrap_or(false)
     }
 
+    /// Whether the client renders code that is tagged as unnecessary, usually faded out
+    fn client_supports_unnecessary_tag(&self) -> bool {
+        let try_fun = || {
+            Some(
+                self.init_params
+                    .as_ref()?
+                    .capabilities
+                    .text_document
+                    .as_ref()?
+                    .publish_diagnostics
+                    .as_ref()?
+                    .tag_support
+                    .as_ref()?
+                    .value_set
+                    .contains(&DiagnosticTag::UNNECESSARY),
+            )
+        };
+        try_fun().unwrap_or(false)
+    }
+
     fn client_supports_did_change_watched_files(&self) -> bool {
         let try_fun = || {
             self.init_params
