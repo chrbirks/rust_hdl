@@ -21,7 +21,7 @@ use crate::vhdl_server::VHDLServerSettings;
 /// Set up the IO channel for `stdio` and start the VHDL language server.
 pub fn start(settings: VHDLServerSettings) {
     let (connection, io_threads) = Connection::stdio();
-    let connection_rpc = Rc::new(ConnectionRpcChannel::new(connection));
+    let connection_rpc = Rc::new(ConnectionRpcChannel::new(queue_incoming(connection)));
     let rpc = SharedRpcChannel::new(connection_rpc.clone());
     let mut server = VHDLServer::new_settings(rpc, settings);
     connection_rpc.handle_initialization(&mut server);
@@ -32,6 +32,25 @@ pub fn start(settings: VHDLServerSettings) {
 
 /// Wrapper for Connection implementing RpcChannel + Clone
 /// and keeping track of outgoing request IDs.
+/// The standard input is read one message at a time, the next one when the
+/// previous one is taken. Move the messages to a queue as they arrive, so that
+/// the server sees what waits behind the message that it handles.
+fn queue_incoming(connection: Connection) -> Connection {
+    let Connection { sender, receiver } = connection;
+    let (queue, queued) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        for message in receiver {
+            if queue.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    Connection {
+        sender,
+        receiver: queued,
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionRpcChannel {
     connection: Rc<Connection>,
@@ -188,6 +207,12 @@ impl ConnectionRpcChannel {
                     }
                 }
                 lsp_server::Message::Notification(mut notification) => {
+                    if is_text_change(&notification) {
+                        let (changes, next) = self.take_queued_text_changes(notification);
+                        server.text_documents_did_change(&changes);
+                        next_message = next;
+                        continue;
+                    }
                     if is_watched_files_change(&notification) {
                         next_message = self.merge_queued_file_changes(&mut notification);
                     }
@@ -226,6 +251,35 @@ impl ConnectionRpcChannel {
             }
         }
         None
+    }
+
+    /// Take the text changes that are already queued behind a text change, so that
+    /// text which arrives faster than it is analysed is analysed once and not
+    /// change by change.
+    /// Returns the first queued message of another kind, to be handled next.
+    fn take_queued_text_changes(
+        &self,
+        notification: lsp_server::Notification,
+    ) -> (
+        Vec<lsp_types::DidChangeTextDocumentParams>,
+        Option<lsp_server::Message>,
+    ) {
+        use lsp_types::notification::Notification;
+        let extract = |notification: lsp_server::Notification| {
+            notification
+                .extract(notification::DidChangeTextDocument::METHOD)
+                .unwrap_or_else(|err| panic!("{err:?}"))
+        };
+        let mut changes = vec![extract(notification)];
+        loop {
+            match self.connection.receiver.try_recv() {
+                Ok(lsp_server::Message::Notification(queued)) if is_text_change(&queued) => {
+                    changes.push(extract(queued))
+                }
+                Ok(message) => return (changes, Some(message)),
+                Err(_) => return (changes, None),
+            }
+        }
     }
 
     /// Send responses (to requests sent by the client) back to the client.
@@ -353,6 +407,11 @@ impl ConnectionRpcChannel {
     }
 }
 
+fn is_text_change(notification: &lsp_server::Notification) -> bool {
+    use lsp_types::notification::Notification;
+    notification.method == notification::DidChangeTextDocument::METHOD
+}
+
 fn is_watched_files_change(notification: &lsp_server::Notification) -> bool {
     use lsp_types::notification::Notification;
     notification.method == notification::DidChangeWatchedFiles::METHOD
@@ -378,6 +437,73 @@ mod tests {
             .iter()
             .map(|change| change["uri"].as_str().unwrap())
             .collect()
+    }
+
+    fn text_change(text: &str) -> Message {
+        Message::Notification(Notification {
+            method: "textDocument/didChange".to_owned(),
+            params: json!({
+                "textDocument": { "uri": "file:///a.vhd", "version": 1 },
+                "contentChanges": [{ "text": text }]
+            }),
+        })
+    }
+
+    /// As the standard input does: a message is handed over when it is taken
+    #[test]
+    fn incoming_messages_are_queued_while_the_server_is_busy() {
+        let (sender, _) = crossbeam_channel::unbounded();
+        let (client, receiver) = crossbeam_channel::bounded(0);
+        let connection = queue_incoming(Connection { sender, receiver });
+        // Returns without anything being taken from the connection
+        for text in ["a", "b", "c"] {
+            client.send(text_change(text)).unwrap();
+        }
+        drop(client);
+        assert_eq!(connection.receiver.iter().count(), 3);
+    }
+
+    #[test]
+    fn queued_text_changes_are_taken_up_to_the_next_other_message() {
+        let (server_side, client_side) = Connection::memory();
+        let channel = ConnectionRpcChannel::new(server_side);
+        let request = Message::Request(lsp_server::Request {
+            id: 1.into(),
+            method: "textDocument/completion".to_owned(),
+            params: json!({}),
+        });
+        for message in [
+            text_change("b"),
+            text_change("c"),
+            request,
+            text_change("d"),
+        ] {
+            client_side.sender.send(message).unwrap();
+        }
+        let texts = |changes: &[lsp_types::DidChangeTextDocumentParams]| {
+            changes
+                .iter()
+                .map(|change| change.content_changes[0].text.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let Message::Notification(first) = text_change("a") else {
+            unreachable!()
+        };
+        let (changes, next) = channel.take_queued_text_changes(first);
+        assert_eq!(texts(&changes), vec!["a", "b", "c"]);
+        let Some(Message::Request(next)) = next else {
+            panic!("expected the queued request")
+        };
+        assert_eq!(next.method, "textDocument/completion");
+
+        // The change behind the request stays queued
+        let Ok(Message::Notification(last)) = channel.connection.receiver.recv() else {
+            panic!("expected the last notification")
+        };
+        let (changes, next) = channel.take_queued_text_changes(last);
+        assert_eq!(texts(&changes), vec!["d"]);
+        assert!(next.is_none());
     }
 
     #[test]

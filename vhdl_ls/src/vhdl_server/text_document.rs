@@ -65,20 +65,31 @@ impl VHDLServer {
     }
 
     pub fn text_document_did_change_notification(&mut self, params: &DidChangeTextDocumentParams) {
-        let file_name = uri_to_file_name(&params.text_document.uri);
-        if let Some(source) = self.project.get_source(&file_name) {
-            for content_change in params.content_changes.iter() {
-                let range = content_change.range.map(from_lsp_range);
-                source.change(range.as_ref(), &content_change.text);
+        self.text_documents_did_change(std::slice::from_ref(params));
+    }
+
+    /// Several changes are analysed once, with the text that the last one gives
+    pub fn text_documents_did_change(&mut self, changes: &[DidChangeTextDocumentParams]) {
+        let mut changed = false;
+        for params in changes {
+            let file_name = uri_to_file_name(&params.text_document.uri);
+            if let Some(source) = self.project.get_source(&file_name) {
+                for content_change in params.content_changes.iter() {
+                    let range = content_change.range.map(from_lsp_range);
+                    source.change(range.as_ref(), &content_change.text);
+                }
+                self.project.update_source(&source);
+                changed = true;
+            } else if self.settings.non_project_file_handling != NonProjectFileHandling::Ignore {
+                self.message(Message::error(format!(
+                    "Changing file {} that is not part of the project",
+                    file_name.to_string_lossy()
+                )));
             }
-            self.project.update_source(&source);
+        }
+        if changed {
             self.semantic_token_cache.clear();
             self.publish_diagnostics();
-        } else if self.settings.non_project_file_handling != NonProjectFileHandling::Ignore {
-            self.message(Message::error(format!(
-                "Changing file {} that is not part of the project",
-                file_name.to_string_lossy()
-            )));
         }
     }
 

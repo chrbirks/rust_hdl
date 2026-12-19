@@ -360,4 +360,44 @@ lib.files = [
             }],
         })
     }
+
+    /// The texts in between are not analysed: the last one equals the first one
+    #[test]
+    fn changes_that_arrive_together_are_analysed_once() {
+        let (mock, mut server) = setup_server();
+        let (_tempdir, root_uri) = temp_root_uri();
+        let file_uri = write_file(
+            &root_uri,
+            "file.vhd",
+            "\
+entity ent is
+end entity;
+",
+        );
+        let config_uri = write_config(
+            &root_uri,
+            "
+[libraries]
+lib.files = ['file.vhd']
+",
+        );
+        expect_loaded_config_messages(&mock, &config_uri);
+        initialize_server(&mut server, root_uri.clone());
+
+        let change = |version, start: usize, end: usize, text: &str| DidChangeTextDocumentParams {
+            text_document: VersionedTextDocumentIdentifier::new(file_uri.clone(), version),
+            content_changes: vec![TextDocumentContentChangeEvent {
+                range: Some(Range::new(
+                    Position::new(0, start as u32),
+                    Position::new(0, end as u32),
+                )),
+                range_length: None,
+                text: text.to_string(),
+            }],
+        };
+        server.text_documents_did_change(&[
+            change(1, "entity ent ".len(), "entity ent is".len(), ""),
+            change(2, "entity ent ".len(), "entity ent ".len(), "is"),
+        ]);
+    }
 }

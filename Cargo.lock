@@ -1849,6 +1849,7 @@ name = "vhdl_ls"
 version = "0.89.0+chrbirks.3"
 dependencies = [
  "clap",
+ "crossbeam-channel",
  "env_logger",
  "fnv",
  "fuzzy-matcher",

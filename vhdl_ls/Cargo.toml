@@ -25,6 +25,7 @@ log.workspace = true
 env_logger.workspace = true
 clap.workspace = true
 lsp-server.workspace = true
+crossbeam-channel.workspace = true
 fuzzy-matcher.workspace = true
 
 [dev-dependencies]
