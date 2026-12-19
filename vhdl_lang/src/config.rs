@@ -11,7 +11,7 @@ use std::env;
 use std::fs::File;
 use std::io;
 use std::io::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use fnv::FnvHashMap;
@@ -140,6 +140,8 @@ pub struct Config {
     // Defines the severity that diagnostics are displayed with
     severities: SeverityMap,
     preferred_case: Option<Case>,
+    // Library definitions that were replaced by a later configuration file
+    shadowed_libraries: Vec<LibraryConfig>,
 }
 
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
@@ -148,6 +150,32 @@ pub struct LibraryConfig {
     patterns: Vec<String>,
     exclude_patterns: Vec<String>,
     pub(crate) is_third_party: bool,
+    // The configuration file that defines this library, if read from a file
+    config_file: Option<PathBuf>,
+}
+
+/// The files matched by each pattern of a library
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct ResolvedFiles {
+    /// The `files` patterns, each with the files it matches
+    pub included: Vec<(String, BTreeSet<PathBuf>)>,
+    /// The `exclude` patterns, each with the files it matches
+    pub excluded: Vec<(String, BTreeSet<PathBuf>)>,
+}
+
+impl ResolvedFiles {
+    /// The included files that are not excluded
+    pub fn file_names(&self) -> BTreeSet<PathBuf> {
+        let mut result: BTreeSet<PathBuf> = self
+            .included
+            .iter()
+            .flat_map(|(_, files)| files.iter().cloned())
+            .collect();
+        for (_, files) in self.excluded.iter() {
+            result.retain(|e| !files.contains(e));
+        }
+        result
+    }
 }
 
 impl LibraryConfig {
@@ -155,11 +183,31 @@ impl LibraryConfig {
     /// Only include files that exists
     /// Files that do not exist produce a warning message
     pub fn file_names(&self, messages: &mut dyn MessageHandler) -> Vec<PathBuf> {
-        let mut result = match_file_patterns(&self.patterns, messages);
-        let exclude = match_file_patterns(&self.exclude_patterns, messages);
-        // Remove excluded files from result
-        result.retain(|e| !exclude.contains(e));
-        Vec::from_iter(result)
+        Vec::from_iter(self.resolve_files(messages).file_names())
+    }
+
+    /// Match every pattern against the file system, keeping the result per pattern
+    pub fn resolve_files(&self, messages: &mut dyn MessageHandler) -> ResolvedFiles {
+        let mut resolve = |patterns: &[String]| {
+            patterns
+                .iter()
+                .map(|pattern| (pattern.clone(), match_file_pattern(pattern, messages)))
+                .collect()
+        };
+        ResolvedFiles {
+            included: resolve(&self.patterns),
+            excluded: resolve(&self.exclude_patterns),
+        }
+    }
+
+    /// Returns the configuration file that defines this library
+    pub fn config_file(&self) -> Option<&Path> {
+        self.config_file.as_deref()
+    }
+
+    /// Returns true if the library is marked as third-party
+    pub fn is_third_party(&self) -> bool {
+        self.is_third_party
     }
 
     /// Returns the name of the library
@@ -228,6 +276,7 @@ impl Config {
                     patterns,
                     exclude_patterns,
                     is_third_party,
+                    config_file: None,
                 },
             );
         }
@@ -254,6 +303,7 @@ impl Config {
             severities,
             standard,
             preferred_case: case,
+            shadowed_libraries: Vec::new(),
         })
     }
 
@@ -287,7 +337,11 @@ impl Config {
 
         let parent = file_name.parent().unwrap();
 
-        Config::from_str(&contents, parent).map_err(io::Error::other)
+        let mut config = Config::from_str(&contents, parent).map_err(io::Error::other)?;
+        for library in config.libraries.values_mut() {
+            library.config_file = Some(file_name.to_owned());
+        }
+        Ok(config)
     }
 
     pub fn get_library(&self, name: &str) -> Option<&LibraryConfig> {
@@ -298,14 +352,22 @@ impl Config {
         self.libraries.values()
     }
 
+    /// Library definitions that were replaced by a later configuration file
+    pub fn shadowed_libraries(&self) -> &[LibraryConfig] {
+        &self.shadowed_libraries
+    }
+
     /// Append another config to self
     ///
     /// In case of conflict the appended config takes precedence
     pub fn append(&mut self, config: &Config, messages: &mut dyn MessageHandler) {
         self.standard = config.standard;
+        self.shadowed_libraries
+            .extend(config.shadowed_libraries.iter().cloned());
         for library in config.iter_libraries() {
             if let Some(parent_library) = self.libraries.get_mut(&library.name) {
-                *parent_library = library.clone();
+                let shadowed = std::mem::replace(parent_library, library.clone());
+                self.shadowed_libraries.push(shadowed);
 
                 messages.push(Message::warning(format!(
                     "Re-defined library {}",
@@ -435,52 +497,47 @@ impl Config {
     }
 }
 
-fn match_file_patterns(
-    patterns: &[String],
-    messages: &mut dyn MessageHandler,
-) -> BTreeSet<PathBuf> {
+fn match_file_pattern(pattern: &str, messages: &mut dyn MessageHandler) -> BTreeSet<PathBuf> {
     let mut result = BTreeSet::new();
-    for pattern in patterns.iter() {
-        let stripped_pattern = if cfg!(windows) {
-            pattern.strip_prefix("\\\\?\\").unwrap_or(pattern.as_str())
+    let stripped_pattern = if cfg!(windows) {
+        pattern.strip_prefix("\\\\?\\").unwrap_or(pattern)
+    } else {
+        pattern
+    };
+
+    if is_literal(stripped_pattern) {
+        let file_path = PathBuf::from(pattern);
+
+        if file_path.exists() {
+            result.insert(file_path);
         } else {
-            pattern.as_str()
-        };
+            messages.push(Message::warning(format! {"File {pattern} does not exist"}));
+        }
+    } else {
+        match glob::glob(stripped_pattern) {
+            Ok(paths) => {
+                let mut empty_pattern = true;
 
-        if is_literal(stripped_pattern) {
-            let file_path = PathBuf::from(pattern);
-
-            if file_path.exists() {
-                result.insert(file_path);
-            } else {
-                messages.push(Message::warning(format! {"File {pattern} does not exist"}));
-            }
-        } else {
-            match glob::glob(stripped_pattern) {
-                Ok(paths) => {
-                    let mut empty_pattern = true;
-
-                    for file_path_or_error in paths {
-                        empty_pattern = false;
-                        match file_path_or_error {
-                            Ok(file_path) => {
-                                result.insert(file_path);
-                            }
-                            Err(err) => {
-                                messages.push(Message::error(err.to_string()));
-                            }
+                for file_path_or_error in paths {
+                    empty_pattern = false;
+                    match file_path_or_error {
+                        Ok(file_path) => {
+                            result.insert(file_path);
+                        }
+                        Err(err) => {
+                            messages.push(Message::error(err.to_string()));
                         }
                     }
+                }
 
-                    if empty_pattern {
-                        messages.push(Message::warning(format!(
-                            "Pattern '{stripped_pattern}' did not match any file"
-                        )));
-                    }
+                if empty_pattern {
+                    messages.push(Message::warning(format!(
+                        "Pattern '{stripped_pattern}' did not match any file"
+                    )));
                 }
-                Err(err) => {
-                    messages.push(Message::error(format!("Invalid pattern '{pattern}' {err}")));
-                }
+            }
+            Err(err) => {
+                messages.push(Message::error(format!("Invalid pattern '{pattern}' {err}")));
             }
         }
     }
@@ -712,7 +769,18 @@ lib3.files = [
 
         let mut merged_config = config0;
         merged_config.append(&config1, &mut Vec::new());
-        assert_eq!(merged_config, expected_config);
+        assert_eq!(merged_config.libraries, expected_config.libraries);
+        // The replaced definition of lib2 is kept
+        assert_eq!(
+            merged_config.shadowed_libraries,
+            vec![LibraryConfig {
+                name: "lib2".to_owned(),
+                patterns: vec![parent0.join("pkg2.vhd").to_str().unwrap().to_owned()],
+                exclude_patterns: vec![],
+                is_third_party: false,
+                config_file: None,
+            }]
+        );
     }
 
     #[test]
@@ -859,6 +927,84 @@ lib.exclude = [
         let file_names = config.get_library("lib").unwrap().file_names(&mut messages);
         assert_files_eq(&file_names, &[file1]);
         assert_eq!(messages, vec![]);
+    }
+
+    #[test]
+    fn test_resolve_files_keeps_matches_per_pattern() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let parent = tempdir.path();
+        let config = Config::from_str(
+            "
+[libraries]
+lib.files = [
+  '*.vhd',
+  'sub/**/*.vhd',
+]
+lib.exclude = [
+  'sub/old/*.vhd',
+]
+",
+            parent,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(parent.join("sub/old")).unwrap();
+        std::fs::create_dir_all(parent.join("sub/deep/er")).unwrap();
+        let top = touch(parent, "top.vhd");
+        let old = touch(parent, "sub/old/old.vhd");
+        let deep = touch(parent, "sub/deep/er/deep.vhd");
+
+        let mut messages = vec![];
+        let library = config.get_library("lib").unwrap();
+        let resolved = library.resolve_files(&mut messages);
+        assert_eq!(messages, vec![]);
+
+        let pattern = |pattern: &str| parent.join(pattern).to_str().unwrap().to_owned();
+        assert_eq!(
+            resolved,
+            ResolvedFiles {
+                included: vec![
+                    (pattern("*.vhd"), BTreeSet::from([top.clone()])),
+                    (
+                        pattern("sub/**/*.vhd"),
+                        BTreeSet::from([old.clone(), deep.clone()])
+                    ),
+                ],
+                excluded: vec![(pattern("sub/old/*.vhd"), BTreeSet::from([old]))],
+            }
+        );
+        assert_files_eq(&library.file_names(&mut messages), &[top, deep]);
+    }
+
+    #[test]
+    fn test_append_keeps_replaced_library_definitions() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let parent = tempdir.path();
+        let first = parent.join("first.toml");
+        std::fs::write(
+            &first,
+            "[libraries]\nlib.files = ['a.vhd']\nother.files = []",
+        )
+        .unwrap();
+        let second = parent.join("second.toml");
+        std::fs::write(&second, "[libraries]\nlib.files = ['b.vhd']").unwrap();
+
+        let mut config = Config::read_file_path(&first).unwrap();
+        assert_eq!(config.shadowed_libraries(), &[]);
+        let mut messages = vec![];
+        config.append(&Config::read_file_path(&second).unwrap(), &mut messages);
+        assert_eq!(messages, vec![Message::warning("Re-defined library lib")]);
+
+        let library = config.get_library("lib").unwrap();
+        assert_eq!(library.config_file(), Some(second.as_path()));
+        assert_eq!(
+            config.get_library("other").unwrap().config_file(),
+            Some(first.as_path())
+        );
+        let shadowed = config.shadowed_libraries();
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].name(), "lib");
+        assert_eq!(shadowed[0].config_file(), Some(first.as_path()));
     }
 
     #[test]
