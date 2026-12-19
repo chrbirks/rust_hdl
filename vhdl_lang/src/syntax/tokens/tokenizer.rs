@@ -1172,8 +1172,13 @@ fn parse_quoted(
 
     // Closure that allows usage of the `?` operator
     let mut quoted_inner = || {
-        while let Some(chr) = reader.pop()? {
-            is_multiline |= chr == b'\n';
+        while let Some(chr) = reader.peek()? {
+            if chr == b'\n' {
+                // The end of the line ends it, so that the rest of the file is kept
+                is_multiline = true;
+                break;
+            }
+            reader.skip();
             if chr == quote {
                 if reader.peek()? == Some(quote) {
                     reader.skip();
@@ -1209,17 +1214,17 @@ fn parse_quoted(
         buffer.bytes.push(quote)
     }
 
-    if !found_end {
-        Err(TokenError::range(
-            start.prev_char(),
-            reader.pos(),
-            "Reached EOF before end quote",
-        ))
-    } else if is_multiline {
+    if is_multiline {
         Err(TokenError::range(
             start.prev_char(),
             reader.pos(),
             "Multi line string",
+        ))
+    } else if !found_end {
+        Err(TokenError::range(
+            start.prev_char(),
+            reader.pos(),
+            "Reached EOF before end quote",
         ))
     } else {
         Ok(buffer.clone())
@@ -2663,13 +2668,24 @@ my_other_ident",
 
     #[test]
     fn tokenize_string_literal_error_on_multiline() {
-        // Multiline is illegal
+        // Multiline is illegal. The string ends with its line.
         let code = Code::new("\"str\ning\"");
         let (tokens, diagnostics, _) = code.tokenize_result();
-        assert_eq!(tokens, vec![]);
+        assert_eq!(
+            tokens,
+            vec![Token {
+                kind: Identifier,
+                value: Value::Identifier(code.symbol("ing")),
+                pos: code.s1("ing").pos(),
+                comments: None,
+            }]
+        );
         assert_eq!(
             diagnostics,
-            vec![Diagnostic::syntax_error(code.pos(), "Multi line string")]
+            vec![
+                Diagnostic::syntax_error(code.s1("\"str").pos(), "Multi line string"),
+                Diagnostic::syntax_error(code.s("\"", 2).pos(), "Reached EOF before end quote"),
+            ]
         );
     }
 

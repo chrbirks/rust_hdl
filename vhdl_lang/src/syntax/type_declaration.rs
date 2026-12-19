@@ -17,7 +17,7 @@ use crate::ast::*;
 use crate::ast::{AbstractLiteral, Range};
 use crate::named_entity::Reference;
 use crate::syntax::names::parse_type_mark;
-use crate::syntax::recover::{expect_semicolon, expect_semicolon_or_last};
+use crate::syntax::recover::{expect_semicolon, expect_semicolon_or_last, in_block};
 use itertools::Itertools;
 use vhdl_lang::syntax::parser::ParsingContext;
 use vhdl_lang::TokenId;
@@ -259,7 +259,7 @@ pub fn parse_type_declaration(ctx: &mut ParsingContext<'_>) -> ParseResult<TypeD
 
         Protected => {
             if ctx.stream.skip_if_kind(Body) {
-                let decl = parse_declarative_part(ctx)?;
+                let decl = in_block(ctx, Protected, parse_declarative_part);
                 ctx.stream.expect_kind(End)?;
                 ctx.stream.expect_kind(Protected)?;
                 ctx.stream.expect_kind(Body)?;

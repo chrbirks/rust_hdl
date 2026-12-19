@@ -4,7 +4,7 @@
 //
 // Copyright (c) 2018, Olof Kraigher olof.kraigher@gmail.com
 
-use super::tokens::{HasTokenSpan, Kind::*, TokenSpan};
+use super::tokens::{HasTokenSpan, Kind, Kind::*, TokenSpan};
 use vhdl_lang::syntax::parser::ParsingContext;
 
 use super::common::check_end_identifier_mismatch;
@@ -16,34 +16,76 @@ use super::context::{
     parse_context, parse_library_clause, parse_use_clause, DeclarationOrReference,
 };
 use super::declarative_part::{parse_declarative_part, parse_package_instantiation};
+use crate::ast::token_range::WithTokenSpan;
 use crate::ast::*;
 use crate::data::error_codes::ErrorCode;
 use crate::data::*;
-use crate::syntax::recover::expect_semicolon_or_last;
+use crate::syntax::recover::{
+    at_design_unit, expect_begin, expect_end_or_keyword, expect_semicolon_or_last, in_block,
+    or_report, skip_unexpected,
+};
+use crate::TokenId;
+
+/// Expects the `is` of the head of a design unit. The unit is parsed without it.
+fn expect_is(ctx: &mut ParsingContext<'_>) {
+    let is_token = ctx.stream.expect_kind(Is).map(Some);
+    or_report(ctx, is_token);
+}
+
+/// Parses `end [keyword] [name];` of a design unit.
+/// Returns the `end` token, the name and the last token.
+///
+/// A missing `end` is reported, and the unit ends at the last token.
+fn parse_unit_end(
+    ctx: &mut ParsingContext<'_>,
+    keyword: Kind,
+    body: bool,
+) -> (TokenId, Option<Ident>, TokenId) {
+    let Some(end_token) = expect_end_or_keyword(ctx, keyword) else {
+        let last_token = ctx.stream.get_last_token_id();
+        return (last_token, None, last_token);
+    };
+    if ctx.stream.skip_if_kind(keyword) && body {
+        let body_token = ctx.stream.expect_kind(Body).map(Some);
+        or_report(ctx, body_token);
+    }
+    let end_ident = ctx.stream.pop_optional_ident();
+    (end_token, end_ident, expect_semicolon_or_last(ctx))
+}
+
+/// Parses the declarations of a design unit that has no statements.
+fn parse_declarations(ctx: &mut ParsingContext<'_>) -> Vec<WithTokenSpan<Declaration>> {
+    let mut decl = parse_declarative_part(ctx);
+    while ctx.stream.next_kind_is(Begin) {
+        skip_unexpected(ctx);
+        decl.append(&mut parse_declarative_part(ctx));
+    }
+    decl
+}
 
 /// Parse an entity declaration, token is initial entity token
-/// If a parse error occurs the stream is consumed until and end entity
+///
+/// Once the name is read, what does not parse is reported and skipped.
 pub fn parse_entity_declaration(ctx: &mut ParsingContext<'_>) -> ParseResult<EntityDeclaration> {
     let start_token = ctx.stream.expect_kind(Entity)?;
 
     let ident = WithDecl::new(ctx.stream.expect_ident()?);
-    ctx.stream.expect_kind(Is)?;
+    expect_is(ctx);
 
-    let generic_clause = parse_optional_generic_list(ctx)?;
-    let port_clause = parse_optional_port_list(ctx)?;
+    let generic_clause = parse_optional_generic_list(ctx);
+    let generic_clause = or_report(ctx, generic_clause);
+    let port_clause = parse_optional_port_list(ctx);
+    let port_clause = or_report(ctx, port_clause);
 
-    let decl = parse_declarative_part(ctx)?;
+    let decl = in_block(ctx, Entity, parse_declarative_part);
 
     let begin_token = ctx.stream.pop_if_kind(Begin);
     let statements = if begin_token.is_some() {
-        parse_labeled_concurrent_statements(ctx)?
+        in_block(ctx, Entity, parse_labeled_concurrent_statements)
     } else {
         Vec::new()
     };
-    let end_token = ctx.stream.expect_kind(End)?;
-    ctx.stream.pop_if_kind(Entity);
-    let end_ident = ctx.stream.pop_optional_ident();
-    let semicolon_token = expect_semicolon_or_last(ctx);
+    let (end_token, end_ident, semicolon_token) = parse_unit_end(ctx, Entity, false);
     Ok(EntityDeclaration {
         span: TokenSpan::new(start_token, semicolon_token),
         context_clause: ContextClause::default(),
@@ -64,17 +106,13 @@ pub fn parse_architecture_body(ctx: &mut ParsingContext<'_>) -> ParseResult<Arch
     let ident = WithDecl::new(ctx.stream.expect_ident()?);
     ctx.stream.expect_kind(Of)?;
     let entity_name = ctx.stream.expect_ident()?;
-    ctx.stream.expect_kind(Is)?;
+    expect_is(ctx);
 
-    let decl = parse_declarative_part(ctx)?;
-    let begin_token = ctx.stream.expect_kind(Begin)?;
+    let decl = in_block(ctx, Architecture, parse_declarative_part);
+    let begin_token = expect_begin(ctx);
 
-    let statements = parse_labeled_concurrent_statements(ctx)?;
-    let end_token = ctx.stream.expect_kind(End)?;
-    ctx.stream.pop_if_kind(Architecture);
-
-    let end_ident = ctx.stream.pop_optional_ident();
-    let semicolon_token = expect_semicolon_or_last(ctx);
+    let statements = in_block(ctx, Architecture, parse_labeled_concurrent_statements);
+    let (end_token, end_ident, semicolon_token) = parse_unit_end(ctx, Architecture, false);
 
     Ok(ArchitectureBody {
         span: TokenSpan::new(start_token, semicolon_token),
@@ -94,13 +132,11 @@ pub fn parse_package_declaration(ctx: &mut ParsingContext<'_>) -> ParseResult<Pa
     let start_token = ctx.stream.expect_kind(Package)?;
     let ident = WithDecl::new(ctx.stream.expect_ident()?);
 
-    ctx.stream.expect_kind(Is)?;
-    let generic_clause = parse_optional_generic_list(ctx)?;
-    let decl = parse_declarative_part(ctx)?;
-    let end_token = ctx.stream.expect_kind(End)?;
-    ctx.stream.pop_if_kind(Package);
-    let end_ident = ctx.stream.pop_optional_ident();
-    let semicolon = expect_semicolon_or_last(ctx);
+    expect_is(ctx);
+    let generic_clause = parse_optional_generic_list(ctx);
+    let generic_clause = or_report(ctx, generic_clause);
+    let decl = in_block(ctx, Package, parse_declarations);
+    let (end_token, end_ident, semicolon) = parse_unit_end(ctx, Package, false);
     Ok(PackageDeclaration {
         span: TokenSpan::new(start_token, semicolon),
         context_clause: ContextClause::default(),
@@ -118,14 +154,9 @@ pub fn parse_package_body(ctx: &mut ParsingContext<'_>) -> ParseResult<PackageBo
     ctx.stream.expect_kind(Body)?;
     let ident = ctx.stream.expect_ident()?;
 
-    ctx.stream.expect_kind(Is)?;
-    let decl = parse_declarative_part(ctx)?;
-    let end_token = ctx.stream.expect_kind(End)?;
-    if ctx.stream.skip_if_kind(Package) {
-        ctx.stream.expect_kind(Body)?;
-    }
-    let end_ident = ctx.stream.pop_optional_ident();
-    let semicolon_token = expect_semicolon_or_last(ctx);
+    expect_is(ctx);
+    let decl = in_block(ctx, Package, parse_declarations);
+    let (end_token, end_ident, semicolon_token) = parse_unit_end(ctx, Package, true);
 
     Ok(PackageBody {
         span: TokenSpan::new(start_token, semicolon_token),
@@ -156,6 +187,25 @@ pub fn parse_design_file(ctx: &mut ParsingContext<'_>) -> ParseResult<DesignFile
     let mut design_units = vec![];
 
     while let Some(token) = ctx.stream.peek() {
+        if !matches!(
+            token.kind,
+            Library | Use | Context | Entity | Architecture | Configuration | Package
+        ) {
+            // Text between design units
+            ctx.diagnostics.push(token.kinds_error(&[
+                Library,
+                Use,
+                Context,
+                Entity,
+                Architecture,
+                Configuration,
+                Package,
+            ]));
+            while !(at_design_unit(ctx) || matches!(ctx.stream.peek_kind(), Some(Use) | None)) {
+                ctx.stream.skip();
+            }
+            continue;
+        }
         try_init_token_kind!(
             token,
             Library => {

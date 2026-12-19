@@ -19,8 +19,7 @@ pub fn parse_optional_generic_list(
     ctx: &mut ParsingContext<'_>,
 ) -> ParseResult<Option<InterfaceList>> {
     let mut list = None;
-    loop {
-        let token = ctx.stream.peek_expect()?;
+    while let Some(token) = ctx.stream.peek() {
         let token_id = ctx.stream.get_current_token_id();
         match token.kind {
             Generic => {
@@ -49,8 +48,7 @@ pub fn parse_optional_port_list(
     ctx: &mut ParsingContext<'_>,
 ) -> ParseResult<Option<InterfaceList>> {
     let mut list = None;
-    loop {
-        let token = ctx.stream.peek_expect()?;
+    while let Some(token) = ctx.stream.peek() {
         let token_id = ctx.stream.get_current_token_id();
         match token.kind {
             Port => {

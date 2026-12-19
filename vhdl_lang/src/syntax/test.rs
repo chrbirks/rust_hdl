@@ -430,6 +430,8 @@ impl Code {
             stream: &stream,
             diagnostics: &mut diag,
             standard: self.standard,
+            blocks: Vec::new(),
+            missing_end: None,
         };
         (parse_fun(&mut ctx), diag)
     }
@@ -505,6 +507,8 @@ impl Code {
             stream: &stream,
             diagnostics: &mut diag,
             standard: self.standard,
+            blocks: Vec::new(),
+            missing_end: None,
         };
         let res = parse_fun(&mut ctx);
         (res, diag)
@@ -547,7 +551,7 @@ impl Code {
     }
 
     pub fn declarative_part(&self) -> Vec<WithTokenSpan<Declaration>> {
-        self.parse_ok_no_diagnostics(parse_declarative_part)
+        self.parse_ok_no_diagnostics(|ctx| Ok(parse_declarative_part(ctx)))
     }
     /// Helper to create a identifier at first occurence of name
     pub fn ident(&self) -> Ident {

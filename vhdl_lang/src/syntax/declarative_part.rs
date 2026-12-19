@@ -17,8 +17,12 @@ use super::tokens::{Kind::*, *};
 use super::type_declaration::parse_type_declaration;
 use crate::ast::token_range::WithTokenSpan;
 use crate::ast::{ContextClause, Declaration, PackageInstantiation};
+use crate::data::Symbol;
 use crate::syntax::concurrent_statement::parse_map_aspect;
-use crate::syntax::recover::expect_semicolon_or_last;
+use crate::syntax::recover::{
+    at_design_unit, expect_semicolon_or_last, skip_stray_end, skip_subprogram_statements,
+    skip_until, subprogram_name,
+};
 use crate::syntax::view::parse_mode_view_declaration;
 use vhdl_lang::syntax::parser::ParsingContext;
 
@@ -42,33 +46,35 @@ pub fn parse_package_instantiation(
     })
 }
 
-pub fn is_declarative_part(ctx: &mut ParsingContext<'_>) -> ParseResult<bool> {
-    Ok(matches!(
-        ctx.stream.peek_expect()?.kind,
-        Use | Type
-            | Subtype
-            | Shared
-            | Constant
-            | Signal
-            | Variable
-            | File
-            | Component
-            | Attribute
-            | Alias
-            | Impure
-            | Pure
-            | Function
-            | Procedure
-            | Package
-            | For
-            | View
-            | Begin
-    ))
+pub fn is_declarative_part(ctx: &mut ParsingContext<'_>) -> bool {
+    matches!(
+        ctx.stream.peek_kind(),
+        Some(
+            Use | Type
+                | Subtype
+                | Shared
+                | Constant
+                | Signal
+                | Variable
+                | File
+                | Component
+                | Attribute
+                | Alias
+                | Impure
+                | Pure
+                | Function
+                | Procedure
+                | Package
+                | For
+                | View
+                | Begin
+        )
+    )
 }
 
-pub fn parse_declarative_part(
-    ctx: &mut ParsingContext<'_>,
-) -> ParseResult<Vec<WithTokenSpan<Declaration>>> {
+/// Parses declarations up to a token that ends the declarative part.
+/// A declaration that does not parse is reported and skipped.
+pub fn parse_declarative_part(ctx: &mut ParsingContext<'_>) -> Vec<WithTokenSpan<Declaration>> {
     let mut declarations: Vec<WithTokenSpan<Declaration>> = Vec::new();
 
     fn is_recover_token(kind: Kind) -> bool {
@@ -96,75 +102,64 @@ pub fn parse_declarative_part(
         )
     }
 
+    // The subprograms whose head did not parse. When one has a body, what it
+    // declares is kept as declarations of this part and its statements are skipped.
+    let mut headless: Vec<Option<Symbol>> = Vec::new();
+    let mut failed = false;
+
     while let Some(token) = ctx.stream.peek() {
         let start_token = ctx.stream.get_current_token_id();
-        match token.kind {
-            Begin | End => break,
+        let start_state = ctx.stream.state();
+        let decls: ParseResult<Vec<WithTokenSpan<Declaration>>> = match token.kind {
+            Begin => {
+                if let Some(name) = headless.pop() {
+                    if skip_subprogram_statements(ctx, name.as_ref()) {
+                        continue;
+                    }
+                }
+                break;
+            }
+            End => {
+                if skip_stray_end(ctx, !failed) {
+                    continue;
+                }
+                break;
+            }
+            _ if at_design_unit(ctx) => break,
             Type | Subtype | Component | Impure | Pure | Function | Procedure | Package | For => {
                 let decl = match token.kind {
-                    Type | Subtype => parse_type_declaration(ctx).map(Declaration::Type)?,
-                    Component => parse_component_declaration(ctx).map(Declaration::Component)?,
-                    Impure | Pure | Function | Procedure => parse_subprogram(ctx)?,
-                    Package => parse_package_instantiation(ctx).map(Declaration::Package)?,
-                    For => {
-                        parse_configuration_specification(ctx).map(Declaration::Configuration)?
-                    }
+                    Type | Subtype => parse_type_declaration(ctx).map(Declaration::Type),
+                    Component => parse_component_declaration(ctx).map(Declaration::Component),
+                    Impure | Pure | Function | Procedure => parse_subprogram(ctx),
+                    Package => parse_package_instantiation(ctx).map(Declaration::Package),
+                    For => parse_configuration_specification(ctx).map(Declaration::Configuration),
                     _ => unreachable!(),
                 };
-                let end_token = ctx.stream.get_last_token_id();
-                declarations.push(WithTokenSpan::new(
-                    decl,
-                    TokenSpan::new(start_token, end_token),
-                ));
+                decl.map(|decl| {
+                    let end_token = ctx.stream.get_last_token_id();
+                    vec![WithTokenSpan::new(
+                        decl,
+                        TokenSpan::new(start_token, end_token),
+                    )]
+                })
             }
-
-            File | Shared | Constant | Signal | Variable | Attribute => {
-                let decls: ParseResult<Vec<WithTokenSpan<Declaration>>> = match token.kind {
-                    File => parse_file_declaration(ctx)
-                        .map(|decl| vec![decl.map_into(Declaration::File)]),
-                    Shared | Constant | Signal | Variable => parse_object_declaration(ctx)
-                        .map(|decl| vec![decl.map_into(Declaration::Object)]),
-                    Attribute => parse_attribute(ctx).map(|decls| {
-                        decls
-                            .into_iter()
-                            .map(|decl| decl.map_into(Declaration::Attribute))
-                            .collect()
-                    }),
-                    _ => unreachable!(),
-                };
-                match decls.or_recover_until(ctx, is_recover_token) {
-                    Ok(ref mut decls) => declarations.append(decls),
-                    Err(err) => {
-                        ctx.diagnostics.push(err);
-                    }
-                }
+            File => parse_file_declaration(ctx).map(|decl| vec![decl.map_into(Declaration::File)]),
+            Shared | Constant | Signal | Variable => {
+                parse_object_declaration(ctx).map(|decl| vec![decl.map_into(Declaration::Object)])
             }
-
-            Use | Alias => {
-                let decl: ParseResult<WithTokenSpan<Declaration>> = match token.kind {
-                    Use => parse_use_clause(ctx).map(|decl| decl.map_into(Declaration::Use)),
-                    Alias => {
-                        parse_alias_declaration(ctx).map(|decl| decl.map_into(Declaration::Alias))
-                    }
-                    _ => unreachable!(),
-                };
-                match decl.or_recover_until(ctx, is_recover_token) {
-                    Ok(decl) => declarations.push(decl),
-                    Err(err) => {
-                        ctx.diagnostics.push(err);
-                    }
-                }
+            Attribute => parse_attribute(ctx).map(|decls| {
+                decls
+                    .into_iter()
+                    .map(|decl| decl.map_into(Declaration::Attribute))
+                    .collect()
+            }),
+            Use => parse_use_clause(ctx).map(|decl| vec![decl.map_into(Declaration::Use)]),
+            Alias => {
+                parse_alias_declaration(ctx).map(|decl| vec![decl.map_into(Declaration::Alias)])
             }
-
             View => {
-                match parse_mode_view_declaration(ctx).or_recover_until(ctx, is_recover_token) {
-                    Ok(decl) => declarations.push(decl.map_into(Declaration::View)),
-                    Err(err) => {
-                        ctx.diagnostics.push(err);
-                    }
-                }
+                parse_mode_view_declaration(ctx).map(|decl| vec![decl.map_into(Declaration::View)])
             }
-
             _ => {
                 use crate::VHDLStandard::*;
                 let expected: &[Kind] = match ctx.standard {
@@ -178,12 +173,32 @@ pub fn parse_declarative_part(
                     ],
                 };
                 ctx.diagnostics.push(token.kinds_error(expected));
-                ctx.stream.skip_until(is_recover_token)?;
+                ctx.stream.skip();
+                skip_until(ctx, is_recover_token);
+                continue;
+            }
+        };
+        match decls {
+            Ok(mut decls) => declarations.append(&mut decls),
+            Err(err) => {
+                ctx.diagnostics.push(err);
+                failed = true;
+                if matches!(token.kind, Impure | Pure | Function | Procedure) {
+                    let state = ctx.stream.state();
+                    ctx.stream.set_state(start_state);
+                    headless.push(subprogram_name(ctx));
+                    ctx.stream.set_state(state);
+                }
+                // The declaration starts with a token that stops the recovery
+                if ctx.stream.get_current_token_id() == start_token {
+                    ctx.stream.skip();
+                }
+                skip_until(ctx, is_recover_token);
             }
         }
     }
 
-    Ok(declarations)
+    declarations
 }
 
 #[cfg(test)]
@@ -251,7 +266,7 @@ constant x: natural := 5;
         let (decls, msgs) = code.with_partial_stream_diagnostics(parse_declarative_part);
         assert_eq!(
             decls,
-            Ok(vec![WithTokenSpan::new(
+            vec![WithTokenSpan::new(
                 Declaration::Object(ObjectDeclaration {
                     class: ObjectClass::Constant,
                     idents: vec![code.s1("x").decl_ident()],
@@ -260,7 +275,7 @@ constant x: natural := 5;
                     expression: Some(code.s1("5").cond_expr())
                 }),
                 code.s1("constant x: natural := 5;").token_span()
-            )])
+            )]
         );
 
         assert_eq!(
@@ -280,7 +295,7 @@ constant x: natural := 5;
         // Just checking that there is not an infinite loop
         let code = Code::new("invalid");
         let (decl, _) = code.with_partial_stream_diagnostics(parse_declarative_part);
-        assert!(decl.is_err());
+        assert!(decl.is_empty());
     }
 
     #[test]

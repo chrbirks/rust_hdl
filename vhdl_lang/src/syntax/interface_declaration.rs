@@ -18,6 +18,7 @@ use crate::ast::token_range::{WithToken, WithTokenSpan};
 /// LRM 6.5 Interface declarations
 use crate::ast::*;
 use crate::data::*;
+use crate::syntax::recover::at_design_unit;
 use itertools::Itertools;
 use vhdl_lang::syntax::parser::ParsingContext;
 use vhdl_lang::VHDLStandard::VHDL2019;
@@ -476,9 +477,23 @@ fn parse_interface_list(
 
     let left_par = ctx.stream.expect_kind(LeftPar)?;
     let right_par;
+    // The error for it also says that a `)` is missing
+    let mut separator_missing = false;
 
     'outer: loop {
-        let token = ctx.stream.peek_expect()?;
+        // A token that cannot be part of the list ends it
+        let token = match ctx.stream.peek() {
+            Some(token) if !(matches!(token.kind, Begin | End) || at_design_unit(ctx)) => token,
+            _ => {
+                if let Err(err) = ctx.stream.expect_kind(RightPar) {
+                    if !separator_missing {
+                        ctx.diagnostics.push(err);
+                    }
+                }
+                right_par = ctx.stream.get_last_token_id();
+                break;
+            }
+        };
         match token.kind {
             RightPar => {
                 if interface_list.is_empty() {
@@ -523,6 +538,12 @@ fn parse_interface_list(
                                     ctx.stream.skip();
                                     break 'outer;
                                 }
+                                Begin | End => {
+                                    continue 'outer;
+                                }
+                                _ if at_design_unit(ctx) => {
+                                    continue 'outer;
+                                }
                                 _ => {
                                     ctx.stream.skip();
                                 }
@@ -531,7 +552,9 @@ fn parse_interface_list(
                     }
                 }
 
+                separator_missing = false;
                 if let Err(err) = parse_semicolon_separator(ctx) {
+                    separator_missing = true;
                     ctx.diagnostics.push(err);
                     // Ignore comma when recovering from errors
                     ctx.stream.pop_if_kind(Comma);

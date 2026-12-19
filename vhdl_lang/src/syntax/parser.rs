@@ -4,7 +4,7 @@
 //
 // Copyright (c) 2018, Olof Kraigher olof.kraigher@gmail.com
 
-use super::tokens::{Symbols, TokenStream, Tokenizer};
+use super::tokens::{Kind, Symbols, TokenStream, Tokenizer};
 use crate::ast::DesignFile;
 use crate::data::*;
 use crate::standard::VHDLStandard;
@@ -23,6 +23,10 @@ pub(crate) struct ParsingContext<'a> {
     pub stream: &'a TokenStream<'a>,
     pub diagnostics: &'a mut dyn DiagnosticHandler,
     pub standard: VHDLStandard,
+    /// The keywords of the constructs with an `end` that are being parsed, outermost first
+    pub blocks: Vec<Kind>,
+    /// Where a missing `end` was last reported, to report it for one construct only
+    pub missing_end: Option<usize>,
 }
 
 impl TokenAccess for ParsingContext<'_> {
@@ -66,6 +70,8 @@ impl VHDLParser {
             stream: &stream,
             diagnostics,
             standard: self.standard,
+            blocks: Vec::new(),
+            missing_end: None,
         };
 
         match parse_design_file(&mut ctx) {

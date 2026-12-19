@@ -5,7 +5,6 @@
 // Copyright (c) 2018, Olof Kraigher olof.kraigher@gmail.com
 
 use std::cell::Cell;
-use vhdl_lang::syntax::parser::ParsingContext;
 
 use super::tokenizer::Kind::*;
 use super::tokenizer::*;
@@ -204,6 +203,12 @@ impl<'a> TokenStream<'a> {
         }
     }
 
+    pub fn nth_kind(&self, idx: usize) -> Option<Kind> {
+        self.tokens
+            .get(self.get_idx() + idx)
+            .map(|token| token.kind)
+    }
+
     pub fn next_kinds_are(&self, kinds: &[Kind]) -> bool {
         kinds
             .iter()
@@ -305,33 +310,6 @@ impl TokenAccess for TokenStream<'_> {
 
     fn get_token_slice(&self, start_id: TokenId, end_id: TokenId) -> &[Token] {
         self.tokens[self.token_offset.get()..].get_token_slice(start_id, end_id)
-    }
-}
-
-pub trait Recover<T> {
-    fn or_recover_until<F>(self, ctx: &mut ParsingContext<'_>, cond: F) -> DiagnosticResult<T>
-    where
-        F: Fn(Kind) -> bool;
-}
-
-impl<T> Recover<T> for DiagnosticResult<T> {
-    fn or_recover_until<F>(self, ctx: &mut ParsingContext<'_>, cond: F) -> DiagnosticResult<T>
-    where
-        F: Fn(Kind) -> bool,
-    {
-        match self {
-            Ok(res) => Ok(res),
-            Err(ref original_err) => {
-                let res = ctx.stream.skip_until(cond);
-                match res {
-                    Ok(()) => self,
-                    Err(err) => {
-                        ctx.diagnostics.push(original_err.clone());
-                        Err(err)
-                    }
-                }
-            }
-        }
     }
 }
 

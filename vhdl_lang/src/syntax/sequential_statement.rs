@@ -16,9 +16,12 @@ use crate::ast::token_range::WithTokenSpan;
 use crate::ast::*;
 use crate::data::*;
 use crate::syntax::common::check_label_identifier_mismatch;
-use crate::syntax::kinds_error;
-use crate::syntax::recover::{expect_semicolon, expect_semicolon_or_last};
+use crate::syntax::recover::{
+    at_design_unit, expect_end, expect_semicolon, expect_semicolon_or_last, in_block, skip_end,
+    skip_stray_end, skip_unexpected, skip_until,
+};
 use crate::syntax::separated_list::parse_name_list;
+use crate::syntax::{kinds_error, Kind};
 use crate::HasTokenSpan;
 use vhdl_lang::syntax::parser::ParsingContext;
 use vhdl_lang::TokenSpan;
@@ -68,27 +71,89 @@ fn parse_report_statement(ctx: &mut ParsingContext<'_>) -> ParseResult<ReportSta
     Ok(ReportStatement { report, severity })
 }
 
+/// The keyword that ends the statement at the current token, when it has an `end`.
+fn block_keyword(ctx: &ParsingContext<'_>) -> Option<Kind> {
+    let first = if ctx.stream.next_kinds_are(&[Identifier, Colon]) {
+        2
+    } else {
+        0
+    };
+    match ctx.stream.nth_kind(first)? {
+        If => Some(If),
+        Case => Some(Case),
+        For | While | Loop => Some(Loop),
+        _ => None,
+    }
+}
+
+/// Skips what is left of a statement that did not parse.
+/// Of a statement with an `end`, only the head is skipped.
+fn skip_statement(ctx: &mut ParsingContext<'_>, block: Option<Kind>) {
+    let head_end = match block {
+        Some(If) => Some(Then),
+        Some(Case) => Some(RightArrow),
+        Some(Loop) => Some(Loop),
+        _ => None,
+    };
+    skip_until(ctx, |kind| {
+        Some(kind) == head_end || matches!(kind, SemiColon | End | Else | Elsif | When | Begin)
+    });
+    if !head_end.is_some_and(|kind| ctx.stream.skip_if_kind(kind)) {
+        ctx.stream.pop_if_kind(SemiColon);
+    }
+}
+
+/// Parses statements up to a token that ends the list.
+/// A statement that does not parse is reported and skipped.
 pub fn parse_labeled_sequential_statements(
     ctx: &mut ParsingContext<'_>,
-) -> ParseResult<Vec<LabeledSequentialStatement>> {
+) -> Vec<LabeledSequentialStatement> {
     let mut statements = Vec::new();
-    loop {
-        let token = ctx.stream.peek_expect()?;
+    // The statements with an `end` whose head did not parse.
+    // What they contain is kept as statements of this list.
+    let mut headless: Vec<Kind> = Vec::new();
+    while let Some(token) = ctx.stream.peek() {
         match token.kind {
-            End | Else | Elsif | When => {
-                break Ok(statements);
-            }
-            _ => match parse_sequential_statement(ctx) {
-                Ok(stmt) => statements.push(stmt),
-                Err(diag) => {
-                    ctx.diagnostics.push(diag);
-                    let _ = ctx
-                        .stream
-                        .skip_until(|kind| matches!(kind, End | Else | Elsif | When));
+            End => {
+                let own = headless
+                    .iter()
+                    .rposition(|keyword| ctx.stream.nth_kind_is(1, *keyword));
+                if let Some(idx) = own {
+                    headless.truncate(idx);
+                    skip_end(ctx);
+                } else if !skip_stray_end(ctx, true) {
+                    break;
                 }
-            },
+            }
+            Elsif | Else if headless.contains(&If) => {
+                ctx.stream.skip();
+                if token.kind == Elsif {
+                    skip_statement(ctx, Some(If));
+                }
+            }
+            When if headless.contains(&Case) => {
+                ctx.stream.skip();
+                skip_statement(ctx, Some(Case));
+            }
+            Elsif | Else if ctx.blocks.contains(&If) || ctx.blocks.contains(&Generate) => break,
+            When if ctx.blocks.contains(&Case) || ctx.blocks.contains(&Generate) => break,
+            Elsif | Else | When => skip_unexpected(ctx),
+            Begin => break,
+            _ if at_design_unit(ctx) => break,
+            _ => {
+                let block = block_keyword(ctx);
+                match parse_sequential_statement(ctx) {
+                    Ok(stmt) => statements.push(stmt),
+                    Err(diag) => {
+                        ctx.diagnostics.push(diag);
+                        skip_statement(ctx, block);
+                        headless.extend(block);
+                    }
+                }
+            }
         }
     }
+    statements
 }
 
 /// LRM 10.8 If statement
@@ -99,49 +164,33 @@ fn parse_if_statement(
     ctx.stream.expect_kind(If)?;
     let mut conditionals = Vec::new();
     let mut else_branch = None;
-    loop {
+    let end_token = loop {
         let condition = parse_expression(ctx)?;
         ctx.stream.expect_kind(Then)?;
-        let statements = parse_labeled_sequential_statements(ctx)?;
+        let statements = in_block(ctx, If, parse_labeled_sequential_statements);
 
-        let conditional = Conditional {
+        conditionals.push(Conditional {
             condition,
             item: statements,
-        };
+        });
 
-        expect_token!(
-            ctx.stream,
-            end_token,
-            token_id,
-            Elsif => {
-                conditionals.push(conditional);
-            },
+        if ctx.stream.skip_if_kind(Elsif) {
+            continue;
+        }
+        if let Some(token_id) = ctx.stream.pop_if_kind(Else) {
+            let statements = in_block(ctx, If, parse_labeled_sequential_statements);
+            else_branch = Some((statements, token_id));
+        }
+        break expect_end(ctx, If);
+    };
 
-            Else => {
-                conditionals.push(conditional);
-                let statements = parse_labeled_sequential_statements(ctx)?;
-
-                expect_token!(
-                    ctx.stream,
-                    end_token,
-                    End => {
-                        ctx.stream.expect_kind(If)?;
-                        else_branch = Some((statements, token_id));
-                        break;
-                    }
-                );
-            },
-            End => {
-                ctx.stream.expect_kind(If)?;
-                conditionals.push(conditional);
-                break;
-            }
-        );
+    let mut end_label_pos = None;
+    if end_token.is_some() {
+        ctx.stream.expect_kind(If)?;
+        end_label_pos =
+            check_label_identifier_mismatch(ctx, label, ctx.stream.pop_optional_ident());
+        expect_semicolon(ctx);
     }
-
-    let end_label_pos =
-        check_label_identifier_mismatch(ctx, label, ctx.stream.pop_optional_ident());
-    expect_semicolon(ctx);
     Ok(IfStatement {
         conds: Conditionals {
             conditionals,
@@ -163,43 +212,40 @@ fn parse_case_statement(
     ctx.stream.expect_kind(When)?;
     let mut alternatives = Vec::new();
 
-    loop {
+    let end_token = loop {
         let start_token = ctx.stream.get_current_token_id();
         let choices = parse_choices(ctx)?;
         ctx.stream.expect_kind(RightArrow)?;
-        let statements = parse_labeled_sequential_statements(ctx)?;
+        let statements = in_block(ctx, Case, parse_labeled_sequential_statements);
         let end_token = ctx.stream.get_last_token_id();
-        let alternative = Alternative {
+        alternatives.push(Alternative {
             choices,
             item: statements,
             span: TokenSpan::new(start_token, end_token),
-        };
+        });
 
-        expect_token!(
-            ctx.stream,
-            end_token,
-            end_token_id,
-            When => {
-                alternatives.push(alternative);
-            },
-            End => {
-                ctx.stream.expect_kind(Case)?;
-                if is_matching {
-                    ctx.stream.expect_kind(Que)?;
-                }
-                let end_label_pos = check_label_identifier_mismatch(ctx, label, ctx.stream.pop_optional_ident());
-                alternatives.push(alternative);
-                expect_semicolon(ctx);
-                return Ok(CaseStatement {
-                    is_matching,
-                    expression,
-                    alternatives,
-                    end_token: end_token_id,
-                    end_label_pos,
-                });
-            }
-        );
+        if !ctx.stream.skip_if_kind(When) {
+            break expect_end(ctx, Case);
+        }
+    };
+
+    let mut end_label_pos = None;
+    if end_token.is_some() {
+        ctx.stream.expect_kind(Case)?;
+        if is_matching {
+            ctx.stream.expect_kind(Que)?;
+        }
+        end_label_pos =
+            check_label_identifier_mismatch(ctx, label, ctx.stream.pop_optional_ident());
+        expect_semicolon(ctx);
     }
+    Ok(CaseStatement {
+        is_matching,
+        expression,
+        alternatives,
+        end_token: end_token.unwrap_or_else(|| ctx.stream.get_last_token_id()),
+        end_label_pos,
+    })
 }
 
 /// LRM 10.10 Loop statement
@@ -226,25 +272,23 @@ fn parse_loop_statement(
         )
     };
 
-    let statements = parse_labeled_sequential_statements(ctx)?;
+    let statements = in_block(ctx, Loop, parse_labeled_sequential_statements);
 
-    expect_token!(
-        ctx.stream,
-        end_token,
-        end_token_id,
-        End => {
-            ctx.stream.expect_kind(Loop)?;
-            let end_label_pos = check_label_identifier_mismatch(ctx, label, ctx.stream.pop_optional_ident());
-            expect_semicolon(ctx);
-            Ok(LoopStatement {
-                iteration_scheme,
-                loop_token,
-                statements,
-                end_token: end_token_id,
-                end_label_pos,
-            })
-        }
-    )
+    let end_token = expect_end(ctx, Loop);
+    let mut end_label_pos = None;
+    if end_token.is_some() {
+        ctx.stream.expect_kind(Loop)?;
+        end_label_pos =
+            check_label_identifier_mismatch(ctx, label, ctx.stream.pop_optional_ident());
+        expect_semicolon(ctx);
+    }
+    Ok(LoopStatement {
+        iteration_scheme,
+        loop_token,
+        statements,
+        end_token: end_token.unwrap_or_else(|| ctx.stream.get_last_token_id()),
+        end_label_pos,
+    })
 }
 
 /// LRM 10.11 Next statement

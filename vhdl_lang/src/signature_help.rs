@@ -1439,13 +1439,10 @@ end architecture;
 
     #[test]
     fn instantiation_that_does_not_parse() {
-        // Without a closing parenthesis the parser drops the whole architecture
+        // Without a closing parenthesis the parser drops the statement
         for instance in [
             "  inst : entity work.uart(a)\n    generic map (parity => true)\n    port map (clk => clk, rst =>",
             "  inst : entity work.uart\n    port map (clk => clk, rst =>",
-            // The component declaration is lost with the architecture: default binding
-            "  inst : component uart\n    port map (clk => clk, rst =>",
-            "  inst : uart port map (clk => clk, rst =>",
         ] {
             let mut builder = LibraryBuilder::new();
             let code = instantiation(&mut builder, instance);
@@ -1455,6 +1452,24 @@ end architecture;
                 (
                     format!("entity uart port ({UART_PORTS})").as_str(),
                     Some("rst : in bit")
+                ),
+                "{instance}"
+            );
+        }
+
+        // The component of the architecture has no port `rst`
+        for instance in [
+            "  inst : component uart\n    port map (clk => clk, rst =>",
+            "  inst : uart port map (clk => clk, rst =>",
+        ] {
+            let mut builder = LibraryBuilder::new();
+            let code = instantiation(&mut builder, instance);
+            let help = help_after(&builder, &code, "clk => clk, rst =>").unwrap();
+            assert_eq!(
+                active(&help),
+                (
+                    "component uart port (clk : in bit; data : out bit_vector(width - 1 downto 0))",
+                    None
                 ),
                 "{instance}"
             );

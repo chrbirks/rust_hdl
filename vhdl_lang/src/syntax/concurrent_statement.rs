@@ -22,7 +22,10 @@ use super::waveform::{parse_delay_mechanism, parse_waveform};
 use crate::ast::token_range::WithTokenSpan;
 use crate::ast::*;
 use crate::data::*;
-use crate::syntax::recover::{expect_semicolon, expect_semicolon_or_last};
+use crate::syntax::recover::{
+    at_design_unit, expect_begin, expect_end, expect_semicolon, expect_semicolon_or_last, in_block,
+    skip_end, skip_stray_end, skip_unexpected, skip_until,
+};
 use crate::syntax::{Kind, TokenAccess};
 use crate::TokenId;
 use vhdl_lang::syntax::parser::ParsingContext;
@@ -48,13 +51,10 @@ pub fn parse_block_statement(
     };
     let is_token = ctx.stream.pop_if_kind(Is);
     let header = parse_block_header(ctx)?;
-    let decl = parse_declarative_part(ctx)?;
-    let begin_token = ctx.stream.expect_kind(Begin)?;
-    let statements = parse_labeled_concurrent_statements(ctx)?;
-    let end_token = ctx.stream.expect_kind(End)?;
-    ctx.stream.expect_kind(Block)?;
-    let end_ident = ctx.stream.pop_optional_ident();
-    let end_tok = expect_semicolon_or_last(ctx);
+    let decl = in_block(ctx, Block, parse_declarative_part);
+    let begin_token = expect_begin(ctx);
+    let statements = in_block(ctx, Block, parse_labeled_concurrent_statements);
+    let (end_token, end_ident, end_tok) = parse_end(ctx, Block)?;
     Ok(BlockStatement {
         guard_condition,
         is_token,
@@ -66,6 +66,23 @@ pub fn parse_block_statement(
         end_label_pos: check_label_identifier_mismatch(ctx, label, end_ident),
         span: TokenSpan::new(start_tok, end_tok),
     })
+}
+
+/// Parses `end <keyword> [label];`.
+/// Returns the `end` token, the label and the last token.
+///
+/// A missing `end` is reported, and the construct ends at the last token.
+fn parse_end(
+    ctx: &mut ParsingContext<'_>,
+    keyword: Kind,
+) -> ParseResult<(TokenId, Option<Ident>, TokenId)> {
+    let Some(end_token) = expect_end(ctx, keyword) else {
+        let last_token = ctx.stream.get_last_token_id();
+        return Ok((last_token, None, last_token));
+    };
+    ctx.stream.expect_kind(keyword)?;
+    let end_ident = ctx.stream.pop_optional_ident();
+    Ok((end_token, end_ident, expect_semicolon_or_last(ctx)))
 }
 
 fn parse_block_header(ctx: &mut ParsingContext<'_>) -> ParseResult<BlockHeader> {
@@ -177,19 +194,58 @@ fn parse_block_header(ctx: &mut ParsingContext<'_>) -> ParseResult<BlockHeader> 
     })
 }
 
-/// LRM 11.3 Process statement
-pub fn parse_process_statement(
+/// Parses the sensitivity list after its left parenthesis.
+/// When it does not parse, the names that did are kept.
+fn parse_sensitivity_list(
     ctx: &mut ParsingContext<'_>,
-    label: Option<&Ident>,
-    postponed: Option<TokenId>,
-) -> ParseResult<ProcessStatement> {
-    let process_token = ctx.stream.expect_kind(Process)?;
-    let sensitivity_list = if let Some(left_par) = ctx.stream.pop_if_kind(LeftPar) {
-        peek_token!(ctx.stream, token,
+    left_par: TokenId,
+) -> WithTokenSpan<SensitivityList> {
+    let mut names = Vec::new();
+    let (list, right_par) = match parse_sensitivity_items(ctx, &mut names) {
+        Ok(result) => result,
+        Err(err) => {
+            ctx.diagnostics.push(err);
+            skip_until(ctx, |kind| {
+                matches!(
+                    kind,
+                    RightPar
+                        | Is
+                        | Begin
+                        | End
+                        | SemiColon
+                        | Variable
+                        | Constant
+                        | Type
+                        | Subtype
+                        | File
+                        | Function
+                        | Procedure
+                        | Use
+                        | Alias
+                        | Attribute
+                )
+            });
+            let right_par = ctx
+                .stream
+                .pop_if_kind(RightPar)
+                .unwrap_or_else(|| ctx.stream.get_last_token_id());
+            (SensitivityList::Names(names), right_par)
+        }
+    };
+    WithTokenSpan::new(list, TokenSpan::new(left_par, right_par))
+}
+
+/// Returns the sensitivity list and its right parenthesis.
+/// On an error, `names` holds the names before it.
+fn parse_sensitivity_items(
+    ctx: &mut ParsingContext<'_>,
+    names: &mut Vec<WithTokenSpan<Name>>,
+) -> ParseResult<(SensitivityList, TokenId)> {
+    peek_token!(ctx.stream, token,
         All => {
             ctx.stream.skip();
             let right_par = ctx.stream.expect_kind(RightPar)?;
-            Some(WithTokenSpan::new(SensitivityList::All, TokenSpan::new(left_par, right_par)))
+            Ok((SensitivityList::All, right_par))
         },
         RightPar => {
             let right_par = ctx.stream.get_current_token_id();
@@ -197,17 +253,16 @@ pub fn parse_process_statement(
             ctx.diagnostics.push(
                 Diagnostic::syntax_error(token, "Processes with sensitivity lists must contain at least one element.")
             );
-            Some(WithTokenSpan::new(SensitivityList::Names(Vec::new()), TokenSpan::new(left_par, right_par)))
+            Ok((SensitivityList::Names(Vec::new()), right_par))
         },
         Identifier => {
-            let mut names = Vec::with_capacity(1);
             loop {
                 names.push(parse_name(ctx)?);
                 peek_token!(ctx.stream, token,
                     RightPar => {
                         let right_par = ctx.stream.get_current_token_id();
                         ctx.stream.skip();
-                        break Some(WithTokenSpan::new(SensitivityList::Names(names), TokenSpan::new(left_par, right_par)));
+                        break Ok((SensitivityList::Names(std::mem::take(names)), right_par));
                     },
                     Comma => {
                         ctx.stream.skip();
@@ -215,30 +270,45 @@ pub fn parse_process_statement(
                     Identifier => {
                     }
                 );
-
             }
-        })
-    } else {
-        None
-    };
+        }
+    )
+}
+
+/// LRM 11.3 Process statement
+pub fn parse_process_statement(
+    ctx: &mut ParsingContext<'_>,
+    label: Option<&Ident>,
+    postponed: Option<TokenId>,
+) -> ParseResult<ProcessStatement> {
+    let process_token = ctx.stream.expect_kind(Process)?;
+    let sensitivity_list = ctx
+        .stream
+        .pop_if_kind(LeftPar)
+        .map(|left_par| parse_sensitivity_list(ctx, left_par));
 
     let is_token = ctx.stream.pop_if_kind(Is);
-    let decl = parse_declarative_part(ctx)?;
-    let begin_token = ctx.stream.expect_kind(Begin)?;
-    let statements = parse_labeled_sequential_statements(ctx)?;
-    let end_token = ctx.stream.expect_kind(End)?;
+    let decl = in_block(ctx, Process, parse_declarative_part);
+    let begin_token = expect_begin(ctx);
+    let statements = in_block(ctx, Process, parse_labeled_sequential_statements);
 
-    if let Some(token) = ctx.stream.pop_if_kind(Postponed) {
-        if postponed.is_none() {
-            ctx.diagnostics.push(Diagnostic::syntax_error(
-                ctx.stream.index(token),
-                "'postponed' at the end of non-postponed process.",
-            ));
+    let mut end_ident = None;
+    let mut end_tok = ctx.stream.get_last_token_id();
+    let mut end_token = end_tok;
+    if let Some(token) = expect_end(ctx, Process) {
+        end_token = token;
+        if let Some(token) = ctx.stream.pop_if_kind(Postponed) {
+            if postponed.is_none() {
+                ctx.diagnostics.push(Diagnostic::syntax_error(
+                    ctx.stream.index(token),
+                    "'postponed' at the end of non-postponed process.",
+                ));
+            }
         }
+        ctx.stream.expect_kind(Process)?;
+        end_ident = ctx.stream.pop_optional_ident();
+        end_tok = expect_semicolon_or_last(ctx);
     }
-    ctx.stream.expect_kind(Process)?;
-    let end_ident = ctx.stream.pop_optional_ident();
-    let end_tok = expect_semicolon_or_last(ctx);
     Ok(ProcessStatement {
         postponed: postponed.is_some(),
         sensitivity_list,
@@ -400,32 +470,42 @@ pub fn parse_instantiation_statement(
 
 fn parse_optional_declarative_part(
     ctx: &mut ParsingContext<'_>,
-) -> ParseResult<Option<(Vec<WithTokenSpan<Declaration>>, TokenId)>> {
-    if is_declarative_part(ctx)? {
-        let decls = parse_declarative_part(ctx)?;
-        let begin_token = ctx.stream.expect_kind(Begin)?;
-        Ok(Some((decls, begin_token)))
+) -> Option<(Vec<WithTokenSpan<Declaration>>, TokenId)> {
+    if is_declarative_part(ctx) {
+        let decls = in_block(ctx, Generate, parse_declarative_part);
+        let begin_token = expect_begin(ctx);
+        Some((decls, begin_token))
     } else {
-        Ok(None)
+        None
     }
+}
+
+/// Whether the `end` at the current token ends a generate body.
+/// The statement ends after it, or the next alternative starts.
+fn at_inner_end(ctx: &ParsingContext<'_>, kinds: &[Kind]) -> bool {
+    ctx.stream.next_kinds_are(kinds)
+        && matches!(
+            ctx.stream.nth_kind(kinds.len()),
+            Some(End | When | Elsif | Else)
+        )
 }
 
 fn parse_generate_body(
     ctx: &mut ParsingContext<'_>,
     alternative_label: Option<WithDecl<Ident>>,
 ) -> ParseResult<GenerateBody> {
-    let decl = parse_optional_declarative_part(ctx)?;
-    let statements = parse_labeled_concurrent_statements(ctx)?;
+    let decl = parse_optional_declarative_part(ctx);
+    let statements = in_block(ctx, Generate, parse_labeled_concurrent_statements);
     let mut end_label = None;
 
     let end_token;
     // Potential inner end [ alternative_label ];
-    if ctx.stream.next_kinds_are(&[End, SemiColon]) {
+    if at_inner_end(ctx, &[End, SemiColon]) {
         end_token = Some(ctx.stream.get_current_token_id());
         // Inner end no label
         ctx.stream.skip();
         ctx.stream.skip();
-    } else if ctx.stream.next_kinds_are(&[End, Identifier]) {
+    } else if at_inner_end(ctx, &[End, Identifier, SemiColon]) {
         end_token = Some(ctx.stream.get_current_token_id());
         ctx.stream.skip();
         // Inner with identifier
@@ -463,10 +543,7 @@ fn parse_for_generate_statement(
     let discrete_range = parse_discrete_range(ctx)?;
     let generate_token = ctx.stream.expect_kind(Generate)?;
     let body = parse_generate_body(ctx, None)?;
-    let end_token = ctx.stream.expect_kind(End)?;
-    ctx.stream.expect_kind(Generate)?;
-    let end_ident = ctx.stream.pop_optional_ident();
-    let end_tok = expect_semicolon_or_last(ctx);
+    let (end_token, end_ident, end_tok) = parse_end(ctx, Generate)?;
 
     Ok(ForGenerateStatement {
         index_name,
@@ -485,7 +562,7 @@ fn parse_if_generate_statement(
     label: Option<&Ident>,
 ) -> ParseResult<IfGenerateStatement> {
     let mut conditionals = Vec::new();
-    let else_branch;
+    let mut else_branch = None;
 
     let start_tok = ctx.stream.expect_kind(If)?;
     loop {
@@ -505,38 +582,30 @@ fn parse_if_generate_statement(
 
         conditionals.push(conditional);
 
-        expect_token!(
-            ctx.stream, end_token, token_id,
-            End => {
-                else_branch = None;
-                break;
-            },
-            Elsif => {},
-            Else => {
-                let alternative_label = expect_token!(
-                    ctx.stream,
-                    token,
-                    token_id,
-                    Generate => {
-                        None
-                    },
-                    Identifier => {
-                        ctx.stream.expect_kind(Colon)?;
-                        ctx.stream.expect_kind(Generate)?;
-                        Some(WithDecl::new(token.to_identifier_value(token_id)?))
-                    }
-                );
-                let body = parse_generate_body(ctx, alternative_label)?;
-                ctx.stream.expect_kind(End)?;
-                else_branch = Some((body, token_id));
-                break;
-            }
-        );
+        if ctx.stream.skip_if_kind(Elsif) {
+            continue;
+        }
+        if let Some(else_token) = ctx.stream.pop_if_kind(Else) {
+            let alternative_label = expect_token!(
+                ctx.stream,
+                token,
+                token_id,
+                Generate => {
+                    None
+                },
+                Identifier => {
+                    ctx.stream.expect_kind(Colon)?;
+                    ctx.stream.expect_kind(Generate)?;
+                    Some(WithDecl::new(token.to_identifier_value(token_id)?))
+                }
+            );
+            let body = parse_generate_body(ctx, alternative_label)?;
+            else_branch = Some((body, else_token));
+        }
+        break;
     }
 
-    ctx.stream.expect_kind(Generate)?;
-    let end_ident = ctx.stream.pop_optional_ident();
-    let end_tok = expect_semicolon_or_last(ctx);
+    let (_, end_ident, end_tok) = parse_end(ctx, Generate)?;
 
     Ok(IfGenerateStatement {
         conds: Conditionals {
@@ -559,7 +628,7 @@ fn parse_case_generate_statement(
     ctx.stream.expect_kind(When)?;
 
     let mut alternatives = Vec::with_capacity(2);
-    let end_token = loop {
+    loop {
         let start_token = ctx.stream.get_current_token_id();
         let alternative_label = {
             if ctx.stream.next_kinds_are(&[Identifier, Colon]) {
@@ -581,16 +650,12 @@ fn parse_case_generate_statement(
             span: TokenSpan::new(start_token, end_token),
         });
 
-        expect_token!(
-            ctx.stream, end_token, end_token_id,
-            End => break end_token_id,
-            When => {}
-        );
-    };
+        if !ctx.stream.skip_if_kind(When) {
+            break;
+        }
+    }
 
-    ctx.stream.expect_kind(Generate)?;
-    let end_ident = ctx.stream.pop_optional_ident();
-    let end_tok = expect_semicolon_or_last(ctx);
+    let (end_token, end_ident, end_tok) = parse_end(ctx, Generate)?;
 
     Ok(CaseGenerateStatement {
         sels: Selection {
@@ -692,30 +757,92 @@ pub fn parse_concurrent_statement(
     Ok(statement)
 }
 
+/// The keyword that ends the statement at the current token, when it has an `end`.
+fn block_keyword(ctx: &ParsingContext<'_>) -> Option<Kind> {
+    let first = if ctx.stream.next_kinds_are(&[Identifier, Colon]) {
+        2
+    } else {
+        0
+    };
+    match ctx.stream.nth_kind(first)? {
+        Block => Some(Block),
+        For | If | Case => Some(Generate),
+        _ => None,
+    }
+}
+
+/// Skips what is left of a statement that did not parse.
+/// Of a statement with an `end`, only the head is skipped.
+fn skip_statement(ctx: &mut ParsingContext<'_>, block: Option<Kind>) {
+    let head_skipped = match block {
+        Some(Generate) => {
+            skip_until(ctx, |kind| {
+                matches!(
+                    kind,
+                    Generate | RightArrow | SemiColon | End | Elsif | Else | When
+                )
+            });
+            ctx.stream.skip_if_kind(Generate) || ctx.stream.skip_if_kind(RightArrow)
+        }
+        Some(_) => {
+            skip_until(ctx, |kind| matches!(kind, Begin | SemiColon | End));
+            ctx.stream.skip_if_kind(Begin)
+        }
+        None => {
+            skip_until(ctx, |kind| {
+                matches!(kind, SemiColon | End | Process | Block | Assert)
+            });
+            false
+        }
+    };
+    if !head_skipped {
+        ctx.stream.pop_if_kind(SemiColon);
+    }
+}
+
+/// Parses statements up to a token that ends the list.
+/// A statement that does not parse is reported and skipped.
 pub fn parse_labeled_concurrent_statements(
     ctx: &mut ParsingContext<'_>,
-) -> ParseResult<Vec<LabeledConcurrentStatement>> {
+) -> Vec<LabeledConcurrentStatement> {
     let mut statements = Vec::new();
-    loop {
-        let token = ctx.stream.peek_expect()?;
+    // The statements with an `end` whose head did not parse.
+    // What they contain is kept as statements of this list.
+    let mut headless: Vec<Kind> = Vec::new();
+    while let Some(token) = ctx.stream.peek() {
         match token.kind {
-            End | Elsif | Else | When => {
-                break Ok(statements);
+            End => {
+                let own = headless
+                    .iter()
+                    .rposition(|keyword| ctx.stream.nth_kind_is(1, *keyword));
+                if let Some(idx) = own {
+                    headless.truncate(idx);
+                    skip_end(ctx);
+                } else if !skip_stray_end(ctx, true) {
+                    break;
+                }
             }
-            _ => match parse_labeled_concurrent_statement(ctx) {
-                Ok(stmt) => {
-                    statements.push(stmt);
+            Elsif | Else | When if headless.contains(&Generate) => {
+                ctx.stream.skip();
+                skip_statement(ctx, Some(Generate));
+            }
+            Elsif | Else | When if ctx.blocks.contains(&Generate) => break,
+            Elsif | Else | When => skip_unexpected(ctx),
+            _ if at_design_unit(ctx) => break,
+            _ => {
+                let block = block_keyword(ctx);
+                match parse_labeled_concurrent_statement(ctx) {
+                    Ok(stmt) => statements.push(stmt),
+                    Err(diagnostic) => {
+                        ctx.diagnostics.push(diagnostic);
+                        skip_statement(ctx, block);
+                        headless.extend(block);
+                    }
                 }
-                Err(diagnostic) => {
-                    ctx.diagnostics.push(diagnostic);
-                    ctx.stream.skip_until(|kind| {
-                        matches!(kind, SemiColon | End | Process | Block | Assert)
-                    })?;
-                    ctx.stream.pop_if_kind(SemiColon);
-                }
-            },
+            }
         }
     }
+    statements
 }
 
 pub fn parse_labeled_concurrent_statement(

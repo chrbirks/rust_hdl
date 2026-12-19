@@ -15,7 +15,9 @@ use crate::data::*;
 use crate::syntax::concurrent_statement::parse_map_aspect;
 use crate::syntax::interface_declaration::parse_generic_interface_list;
 use crate::syntax::names::parse_name;
-use crate::syntax::recover::expect_semicolon_or_last;
+use crate::syntax::recover::{
+    expect_begin, expect_end_or_keyword, expect_semicolon_or_last, in_block,
+};
 use crate::{ast::*, VHDLStandard};
 use vhdl_lang::syntax::parser::ParsingContext;
 
@@ -238,35 +240,35 @@ pub fn parse_subprogram_body(
             SubprogramSpecification::Function(..) => Function,
         }
     };
-    let declarations = parse_declarative_part(ctx)?;
-    let begin_token = ctx.stream.expect_kind(Begin)?;
+    let declarations = in_block(ctx, end_kind, parse_declarative_part);
+    let begin_token = expect_begin(ctx);
 
-    let statements = parse_labeled_sequential_statements(ctx)?;
-    expect_token!(
-        ctx.stream,
-        end_token,
-        end_token_id,
-        End => {
-            ctx.stream.pop_if_kind(end_kind);
-
-            let end_ident = if matches!(ctx.stream.peek_kind(), Some(Identifier | StringLiteral)) {
-                Some(parse_designator(ctx)?)
-            } else {
-                None
-            };
-            let semicolon = expect_semicolon_or_last(ctx);
-
-            Ok(SubprogramBody {
-                span: TokenSpan::new(specification_start_token, semicolon),
-                end_ident_pos: check_end_identifier_mismatch(ctx, specification.subpgm_designator(), end_ident),
-                begin_token,
-                specification,
-                declarations,
-                statements,
-                end_token: end_token_id
-            })
+    let statements = in_block(ctx, end_kind, parse_labeled_sequential_statements);
+    let mut end_ident = None;
+    let mut semicolon = ctx.stream.get_last_token_id();
+    let mut end_token = semicolon;
+    if let Some(token) = expect_end_or_keyword(ctx, end_kind) {
+        end_token = token;
+        ctx.stream.pop_if_kind(end_kind);
+        if matches!(ctx.stream.peek_kind(), Some(Identifier | StringLiteral)) {
+            end_ident = Some(parse_designator(ctx)?);
         }
-    )
+        semicolon = expect_semicolon_or_last(ctx);
+    }
+
+    Ok(SubprogramBody {
+        span: TokenSpan::new(specification_start_token, semicolon),
+        end_ident_pos: check_end_identifier_mismatch(
+            ctx,
+            specification.subpgm_designator(),
+            end_ident,
+        ),
+        begin_token,
+        specification,
+        declarations,
+        statements,
+        end_token,
+    })
 }
 
 pub fn parse_subprogram(ctx: &mut ParsingContext<'_>) -> ParseResult<Declaration> {
