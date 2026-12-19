@@ -29,7 +29,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.89.0+chrbirks.1"
+version = "0.89.0+chrbirks.2"
 authors = ["Olof Kraigher <olof.kraigher@gmail.com>"]
 license = "MPL-2.0"
 edition = "2021"
