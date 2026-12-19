@@ -100,8 +100,7 @@ fn assert_offers_not(text: &str, names: &[&str]) {
 }
 
 #[test]
-fn after_a_design_unit_that_ends_too_early() {
-    // The `end;` ends the architecture, not the process
+fn after_the_end_of_a_design_unit() {
     let text = "\
 package other is
   constant other_const : natural := 1;
@@ -114,11 +113,70 @@ architecture rtl of ent is
 begin
   process
   begin
-    end;
-    sig <= |
+    wait;
+end architecture;
+
+  sig <= |
 ";
     assert_offers(text, &["sig", "clk", "const", "bit", "work"]);
     assert_offers_not(text, &["other_const"]);
+}
+
+#[test]
+fn behind_what_is_not_finished() {
+    // The cursor is behind the last token of the function, process and architecture
+    let text = "\
+use work.pkg.all;
+
+architecture rtl of ent is
+  signal sig : bit;
+
+  function fun return bit is
+    variable fun_var : bit;
+  begin
+    return
+      |
+";
+    assert_offers(text, &["sig", "clk", "const", "fun_var"]);
+
+    let text = "\
+use work.pkg.all;
+
+architecture rtl of ent is
+  signal sig : bit;
+begin
+  process
+    variable var : bit;
+  begin
+    if sig = '1' then
+      var :=
+        |
+
+  other : process
+    variable other_var : bit;
+  begin
+    wait;
+  end process;
+end architecture;
+";
+    assert_offers(text, &["sig", "clk", "const", "var"]);
+
+    // The process before the cursor is finished
+    let text = "\
+architecture rtl of ent is
+  signal sig : bit;
+begin
+  process
+    variable var : bit;
+  begin
+    wait;
+  end process;
+
+  sig <=
+    |
+";
+    assert_offers(text, &["sig", "clk"]);
+    assert_offers_not(text, &["var"]);
 }
 
 #[test]

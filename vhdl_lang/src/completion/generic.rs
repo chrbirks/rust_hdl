@@ -14,9 +14,10 @@ use crate::completion::region::{completion_items_from_region, named_entities_to_
 use crate::data::Symbol;
 use crate::named_entity::{DesignEnt, Visibility};
 use crate::signature_help::{package_region, Scope};
+use crate::syntax::Kind;
 use crate::{
     AnyEntKind, CompletionItem, Design, EntityId, HasTokenSpan, Position, Source, Token,
-    TokenAccess, TokenId,
+    TokenAccess, TokenId, TokenSpan,
 };
 use fnv::FnvHashSet;
 use itertools::{chain, Itertools};
@@ -34,6 +35,7 @@ pub(crate) fn generic_completions<'a>(
     library: Option<&Symbol>,
 ) -> Vec<CompletionItem<'a>> {
     let mut searcher = CompletionSearcher::new(cursor, root);
+    searcher.last_token = tokens.last().map(|token| token.pos.start());
     let _ = root.search_source(source, &mut searcher);
     if !searcher.in_design {
         let scope = Scope::at(root, source, cursor, tokens, library);
@@ -89,6 +91,8 @@ struct CompletionSearcher<'a> {
     completions: Vec<CompletionItem<'a>>,
     /// Whether the cursor is in a design unit that was analysed
     in_design: bool,
+    /// Where the last token before the cursor starts
+    last_token: Option<Position>,
 }
 
 impl<'a> CompletionSearcher<'a> {
@@ -98,11 +102,26 @@ impl<'a> CompletionSearcher<'a> {
             cursor,
             completions: Vec::new(),
             in_design: false,
+            last_token: None,
         }
     }
 }
 
 impl CompletionSearcher<'_> {
+    /// Whether the cursor is in the tokens of `span`, or behind them when they
+    /// are not finished. What has no `end` yet ends with the last token that
+    /// was typed, and what is typed next belongs to it.
+    fn is_at_cursor(&self, ctx: &dyn TokenAccess, span: TokenSpan) -> bool {
+        let pos = span.get_pos(ctx);
+        if pos.contains(self.cursor) {
+            return true;
+        }
+        let is_finished = ctx.index(span.end_token).kind == Kind::SemiColon;
+        // No token is between the span and the cursor
+        let is_last = self.last_token.is_some_and(|start| pos.contains(start));
+        !is_finished && is_last && pos.start() <= self.cursor
+    }
+
     /// Add entity instantiation completions that are visible from within an architecture body
     fn add_entity_instantiations(&mut self, body: &ArchitectureBody) {
         let Some(ent_id) = body.ident.decl.get() else {
@@ -174,41 +193,41 @@ impl Searcher for CompletionSearcher<'_> {
     fn search_decl(&mut self, ctx: &dyn TokenAccess, decl: FoundDeclaration<'_>) -> SearchState {
         let ent_id = match &decl.ast {
             DeclarationItem::Entity(ent_decl) => {
-                if !ent_decl.get_pos(ctx).contains(self.cursor) {
+                if !self.is_at_cursor(ctx, ent_decl.span()) {
                     return NotFinished;
                 }
                 ent_decl.ident.decl.get()
             }
             DeclarationItem::Architecture(body) => {
-                if !body.get_pos(ctx).contains(self.cursor) {
+                if !self.is_at_cursor(ctx, body.span()) {
                     return NotFinished;
                 }
-                if body.statement_span().get_pos(ctx).contains(self.cursor) {
+                if self.is_at_cursor(ctx, body.statement_span()) {
                     self.add_entity_instantiations(body);
                 }
                 body.ident.decl.get()
             }
             DeclarationItem::Package(package) => {
-                if !package.get_pos(ctx).contains(self.cursor) {
+                if !self.is_at_cursor(ctx, package.span()) {
                     return NotFinished;
                 }
                 package.ident.decl.get()
             }
             DeclarationItem::PackageBody(package) => {
-                if !package.get_pos(ctx).contains(self.cursor) {
+                if !self.is_at_cursor(ctx, package.span()) {
                     return NotFinished;
                 }
                 package.ident.decl.get()
             }
             DeclarationItem::Subprogram(subprogram) => {
-                if subprogram.get_pos(ctx).contains(self.cursor) {
+                if self.is_at_cursor(ctx, subprogram.span()) {
                     self.add_declarations(&subprogram.declarations);
                 }
                 return NotFinished;
             }
             DeclarationItem::ConcurrentStatement(statement) => {
                 let statement = &statement.statement;
-                if statement.span.get_pos(ctx).contains(self.cursor) {
+                if self.is_at_cursor(ctx, statement.span) {
                     self.add_declarations(statement_declarations(
                         &statement.item,
                         ctx,
