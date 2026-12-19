@@ -23,7 +23,30 @@ const ENT: &str = "\
 entity ent is
   port (clk : in bit);
 end entity;
+
+entity sub is
+  generic (width : natural);
+  port (
+    sub_clk : in bit;
+    sub_rst : in bit
+  );
+end entity;
 ";
+
+/// An architecture of `ent` that uses [PKG], with the signal `sig`
+fn in_architecture(statements: &str) -> String {
+    format!(
+        "\
+use work.pkg.all;
+
+architecture rtl of ent is
+  signal sig : bit;
+begin
+{statements}
+end architecture;
+"
+    )
+}
 
 /// The names that are offered at the `|` in `text`, in lower case.
 /// It is a file of the library `lib`, which also has [PKG] and [ENT].
@@ -193,4 +216,81 @@ begin
 end architecture;
 ";
     assert_offers(text, &["event"]);
+}
+
+#[test]
+fn in_parentheses() {
+    for statement in [
+        "  sig <= func(|);",
+        "  sig <= func(|",
+        "  sig <= func(si|",
+        "  sig <= func(sig, |);",
+        "  sig <= (|",
+        "  sig <= (sig and |) or clk;",
+        "  process begin\n    if (|) then\n    end if;\n  end process;",
+        "  process begin\n    if (|\n  end process;",
+        "  process begin\n    report func(|\n  end process;",
+    ] {
+        assert_offers(
+            &in_architecture(statement),
+            &["sig", "clk", "const", "func"],
+        );
+    }
+}
+
+#[test]
+fn formals_of_a_map_aspect() {
+    for (statement, formal) in [
+        ("  u : entity work.sub port map (|);", "sub_clk"),
+        (
+            "  u : entity work.sub port map (sub_clk => clk, |);",
+            "sub_rst",
+        ),
+        (
+            "  u : entity work.sub generic map (|) port map (sub_clk => clk);",
+            "width",
+        ),
+        // Without the end of the statement
+        ("  u : entity work.sub port map (|", "sub_clk"),
+        ("  u : entity work.sub port map (sub_|", "sub_clk"),
+        (
+            "  u : entity work.sub port map (sub_clk => clk, |",
+            "sub_rst",
+        ),
+        ("  u : entity work.sub generic map (|", "width"),
+        (
+            "  u : entity work.sub generic map (width => 1) port map (|",
+            "sub_rst",
+        ),
+        (
+            "  u : entity work.sub port map (|\n  sig <= clk;",
+            "sub_clk",
+        ),
+    ] {
+        let text = in_architecture(statement);
+        assert_offers(&text, &[formal]);
+        assert_offers_not(&text, &["sig", "const"]);
+    }
+
+    // A formal that already is associated is not offered again
+    let text = in_architecture("  u : entity work.sub port map (sub_clk => clk, |");
+    assert_offers_not(&text, &["sub_clk"]);
+}
+
+#[test]
+fn actuals_of_a_map_aspect() {
+    for statement in [
+        "  u : entity work.sub port map (sub_clk => |);",
+        "  u : entity work.sub port map (sub_clk => |",
+        "  u : entity work.sub port map (sub_clk => func(|",
+        "  u : entity work.sub port map (sub_clk => func(|));",
+        // Nothing is known about what is instantiated
+        "  u : entity work.missing port map (|",
+        // All formals are associated
+        "  u : entity work.sub port map (sub_clk => clk, sub_rst => clk, |",
+    ] {
+        let text = in_architecture(statement);
+        assert_offers(&text, &["sig", "clk", "const"]);
+        assert_offers_not(&text, &["sub_clk"]);
+    }
 }

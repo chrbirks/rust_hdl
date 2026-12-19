@@ -17,14 +17,16 @@ use std::collections::HashSet;
 
 /// Produces completions for the left hand side of a map aspect, i.e.,
 /// `port map (`
+///
+/// Gives nothing when the cursor is in no map aspect of the syntax tree.
 pub(crate) fn completions_for_map_aspect<'a>(
     root: &'a DesignRoot,
     cursor: Position,
     source: &Source,
-) -> Vec<CompletionItem<'a>> {
+) -> Option<Vec<CompletionItem<'a>>> {
     let mut searcher = MapAspectSearcher::new(root, cursor);
     let _ = root.search_source(source, &mut searcher);
-    searcher.completions
+    searcher.in_map.then_some(searcher.completions)
 }
 
 /// Searches completions for map aspects (VHDL port maps and generic maps).
@@ -34,6 +36,8 @@ struct MapAspectSearcher<'a> {
     root: &'a DesignRoot,
     cursor: Position,
     completions: Vec<CompletionItem<'a>>,
+    /// Whether the cursor is in a map aspect
+    in_map: bool,
 }
 
 impl<'a> MapAspectSearcher<'a> {
@@ -42,6 +46,7 @@ impl<'a> MapAspectSearcher<'a> {
             root,
             cursor,
             completions: Vec::new(),
+            in_map: false,
         }
     }
 
@@ -58,6 +63,7 @@ impl<'a> MapAspectSearcher<'a> {
         if !map.get_span(ctx).contains(self.cursor) {
             return false;
         }
+        self.in_map = true;
         let formals_in_map: HashSet<EntityId> = HashSet::from_iter(map.formals().flatten());
         if let Some(ent) = ent_ref {
             let ids = match kind {

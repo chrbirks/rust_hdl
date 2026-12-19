@@ -75,6 +75,58 @@ pub fn signature_help(
     None
 }
 
+/// Whether the parenthesis that is still open at the end of `tokens` is the
+/// one of a port map or generic map.
+pub(crate) fn in_map_aspect(tokens: &[Token]) -> bool {
+    open_parenthesis(tokens)
+        .and_then(|open| open.checked_sub(1))
+        .is_some_and(|before| tokens[before].kind == Kind::Map)
+}
+
+/// The formals of the map aspect that `tokens` end in, without the ones that
+/// already are associated by name. For a map aspect that is not in the syntax
+/// tree because its statement does not parse.
+pub(crate) fn map_formals<'a>(
+    root: &'a DesignRoot,
+    source: &Source,
+    cursor: Position,
+    tokens: &[Token],
+    library: Option<&Symbol>,
+) -> Option<Vec<EntRef<'a>>> {
+    if !in_map_aspect(tokens) {
+        return None;
+    }
+    let open = open_parenthesis(tokens)?;
+    let scope = Scope::at(root, source, cursor, tokens, library);
+    let (callees, _) = callees_at(root, source, cursor, &scope, tokens, open)?;
+    let mut formals = callees.into_iter().next()?.formals;
+    let named = named_formals(&tokens[open + 1..]);
+    formals.retain(|formal| {
+        !matches!(formal.designator(), Designator::Identifier(name) if named.contains(name))
+    });
+    Some(formals)
+}
+
+/// The first name of each formal part in the associations of `tokens`,
+/// so that `data(3 downto 0) =>` gives `data`.
+fn named_formals(tokens: &[Token]) -> FnvHashSet<Symbol> {
+    let mut named = FnvHashSet::default();
+    // The first name of the association, until it turns out to be a formal part
+    let mut first = None;
+    let mut depth = 0usize;
+    for token in tokens {
+        match token.kind {
+            Kind::LeftPar => depth += 1,
+            Kind::RightPar => depth = depth.saturating_sub(1),
+            Kind::Comma if depth == 0 => first = None,
+            Kind::RightArrow if depth == 0 => named.extend(first.take()),
+            Kind::Identifier if first.is_none() => first = identifier(token).cloned(),
+            _ => {}
+        }
+    }
+    named
+}
+
 /// The index of the parenthesis that is still open at the end of `tokens`.
 fn open_parenthesis(tokens: &[Token]) -> Option<usize> {
     let mut depth = 0usize;

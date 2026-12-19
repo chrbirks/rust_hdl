@@ -13,7 +13,7 @@ use crate::completion::map_aspect::completions_for_map_aspect;
 use crate::completion::selected::{completions_for_selected_name, list_primaries_for_lib};
 use crate::completion::tokenizer::tokenize_input;
 use crate::data::Symbol;
-use crate::signature_help::{name_before, Prefix, Scope};
+use crate::signature_help::{in_map_aspect, map_formals, name_before, Prefix, Scope};
 use crate::syntax::Kind;
 use crate::{EntRef, Position, Source, Token};
 
@@ -146,7 +146,19 @@ pub fn list_completion_options<'a>(
             }
         }
         [.., kind!(LeftPar | Comma)] | [.., kind!(LeftPar | Comma), kind!(Identifier)] => {
-            completions_for_map_aspect(root, cursor, source)
+            // The formals of a map aspect, everywhere else the visible names
+            let formals = if in_map_aspect(&tokens) {
+                completions_for_map_aspect(root, cursor, source).or_else(|| {
+                    let formals = map_formals(root, source, cursor, &tokens, library)?;
+                    Some(formals.into_iter().map(CompletionItem::Formal).collect())
+                })
+            } else {
+                None
+            };
+            match formals {
+                Some(formals) if !formals.is_empty() => formals,
+                _ => generic_completions(root, cursor, source, &tokens, library),
+            }
         }
         [.., kind!(CommAt)] | [.., kind!(CommAt), kind!(Identifier)] => list_all_libraries(root),
         _ => generic_completions(root, cursor, source, &tokens, library),
