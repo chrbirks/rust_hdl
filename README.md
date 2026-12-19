@@ -178,6 +178,26 @@ uninitialized = 'error' # Flag signals/variables/ports that are read but never a
 unnecessary_work_library = false # Disable linting for the 'library work;' statement
 ```
 
+## Debugging which files are analyzed
+
+The `vhdl_lang` binary reads `vhdl_ls.toml` the same way the language server does and can report which files the
+configuration covers. With any of these options, the project is not analyzed.
+
+```console
+$ vhdl_lang --config vhdl_ls.toml --list-analyzed          # analyzed files, grouped by library
+$ vhdl_lang --config vhdl_ls.toml --list-excluded          # excluded files and the patterns responsible
+$ vhdl_lang --config vhdl_ls.toml --why src/old/fifo.vhd   # explain a single file
+$ vhdl_lang --config vhdl_ls.toml --why src                # files in a folder that are neither analyzed nor excluded
+```
+
+`--why` on a file prints the library patterns that include or exclude it. If no pattern matches, it prints hints such as
+a wildcard that stops at a folder boundary (`*` instead of `**`), an exclude pattern that only matches a folder name, a
+library definition replaced by a later configuration file, or a file outside the folder of `vhdl_ls.toml`. It exits with
+code 1 if a queried file is not analyzed or a queried folder contains files that are neither analyzed nor excluded.
+
+Folder scans look for `.vhd` and `.vhdl` files; pass `--ext` (repeatable) to look for other extensions. Add `--json` for
+machine-readable output.
+
 ## Ignoring errors
 
 You can use the comment-pair `-- vhdl_ls off` and `-- vhdl_ls on` to conditionally disable and re-enable parsing of

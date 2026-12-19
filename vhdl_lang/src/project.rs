@@ -400,6 +400,10 @@ impl SourceFile {
         std::mem::take(&mut self.design_file)
     }
 
+    pub fn file_name(&self) -> &Path {
+        self.source.file_name()
+    }
+
     pub fn num_lines(&self) -> usize {
         self.source.contents().num_lines()
     }

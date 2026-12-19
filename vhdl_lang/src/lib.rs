@@ -18,6 +18,7 @@ pub mod ast;
 mod analysis;
 mod config;
 mod data;
+mod file_inventory;
 mod lint;
 mod named_entity;
 mod project;
@@ -31,6 +32,9 @@ pub use crate::config::{Case, Config, LibraryConfig, ResolvedFiles};
 pub use crate::data::{
     Diagnostic, Latin1String, Message, MessageHandler, MessagePrinter, MessageType,
     NullDiagnostics, NullMessages, Position, Range, Severity, SeverityMap, Source, SrcPos,
+};
+pub use crate::file_inventory::{
+    FileInventory, FileReport, FileStatus, Hint, PatternHit, DEFAULT_EXTENSIONS,
 };
 pub use formatting::VHDLFormatter;
 
