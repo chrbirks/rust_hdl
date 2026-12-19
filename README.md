@@ -89,6 +89,18 @@ following snippet to your config:
 
 A `.el` script for creating and maintaining TOML configuration files is available [in this repo](https://github.com/bjfer/hdl-toml).
 
+### Error list of `lsp-treemacs` in large projects
+
+Once `lsp-treemacs-errors-list` has been called, `lsp-treemacs` builds the whole error list again for every
+notification with diagnostics, also when the list is not shown. In a large project this can block Emacs for a long
+time after an edit. [`vhdl_ls/editors/emacs/vhdl-ls-error-list.el`](vhdl_ls/editors/emacs/vhdl-ls-error-list.el) makes
+the list refresh at most twice a second, and only while it is shown:
+
+```elisp
+(load "/path/to/rust_hdl/vhdl_ls/editors/emacs/vhdl-ls-error-list.el")
+(vhdl-ls-error-list-throttle-mode 1)
+```
+
 ## Installation for Neovim
 
 ### Automatic Installation
