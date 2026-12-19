@@ -98,7 +98,22 @@ fn diagnostics_by_uri(diagnostics: Vec<Diagnostic>) -> FnvHashMap<Url, Vec<Diagn
         }
     }
 
+    // The order in which diagnostics are found differs from one analysis to the next.
+    // Without an order of their own, unchanged diagnostics would be sent again.
+    for diagnostics in map.values_mut() {
+        diagnostics.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    }
+
     map
+}
+
+fn sort_key(diagnostic: &Diagnostic) -> (vhdl_lang::Position, vhdl_lang::Position, &str, &str) {
+    (
+        diagnostic.pos.start(),
+        diagnostic.pos.end(),
+        diagnostic.code.into(),
+        &diagnostic.message,
+    )
 }
 
 fn flatten_related(diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
@@ -170,7 +185,7 @@ pub mod tests {
     };
     use regex::Regex;
 
-    use super::{to_lsp_diagnostic, DiagnosticTag};
+    use super::{diagnostics_by_uri, file_name_to_uri, to_lsp_diagnostic, DiagnosticTag};
     use lsp_types::{
         ClientCapabilities, InitializeParams, PublishDiagnosticsClientCapabilities, TagSupport,
         TextDocumentClientCapabilities,
@@ -202,6 +217,38 @@ pub mod tests {
         assert_eq!(tags_of(ErrorCode::Unresolved, true), None);
         // The client does not render the tag
         assert_eq!(tags_of(ErrorCode::Unused, false), None);
+    }
+
+    #[test]
+    fn diagnostics_of_a_file_are_ordered_by_position() {
+        let file_name = std::env::temp_dir().join("file.vhd");
+        let source = Source::inline(&file_name, "one\ntwo\nthree\n");
+        let diagnostic = |line: u32, message: &str, code: ErrorCode| {
+            Diagnostic::new(
+                source.pos(
+                    vhdl_lang::Position::new(line, 0),
+                    vhdl_lang::Position::new(line, 3),
+                ),
+                message,
+                code,
+            )
+        };
+        let ordered = vec![
+            diagnostic(0, "b", ErrorCode::Unused),
+            diagnostic(1, "a", ErrorCode::NeverRead),
+            diagnostic(1, "a", ErrorCode::Unused),
+            diagnostic(1, "b", ErrorCode::Unused),
+            diagnostic(2, "a", ErrorCode::Unused),
+        ];
+        let uri = file_name_to_uri(&file_name);
+
+        let mut reversed = ordered.clone();
+        reversed.reverse();
+        assert_eq!(diagnostics_by_uri(reversed)[&uri], ordered);
+
+        let mut rotated = ordered.clone();
+        rotated.rotate_left(2);
+        assert_eq!(diagnostics_by_uri(rotated)[&uri], ordered);
     }
 
     #[test]
