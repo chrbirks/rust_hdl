@@ -14,18 +14,18 @@ use crate::ast::search::Search;
 use crate::ast::search::SearchResult;
 use crate::ast::search::SearchState;
 use crate::ast::search::Searcher;
+use crate::ast::token_range::WithTokenSpan;
 use crate::ast::ActualPart;
 use crate::ast::AssociationElement;
 use crate::ast::ConditionalExpression;
 use crate::ast::Expression;
 use crate::ast::Mode;
+use crate::ast::Name;
 use crate::ast::UnitId;
 use crate::data::error_codes::ErrorCode;
 use crate::data::DiagnosticHandler;
 use crate::data::Symbol;
-use crate::named_entity::{
-    HasEntityId, InterfaceMode, ObjectEnt, ObjectInterface, Reference, Related,
-};
+use crate::named_entity::{HasEntityId, InterfaceMode, ObjectEnt, Reference, Related};
 use crate::syntax::TokenAccess;
 use crate::AnyEntKind;
 use crate::Config;
@@ -116,6 +116,58 @@ impl<'a> DeadCodeSearcher<'a> {
     }
 }
 
+/// What the formal of an association denotes.
+enum Formal<'a> {
+    Object(ObjectEnt<'a>),
+    /// Not an object, such as a conversion function or a generic type.
+    Other,
+    Unresolved,
+}
+
+impl<'a> DeadCodeSearcher<'a> {
+    fn formal_of(&self, reference: &Reference) -> Formal<'a> {
+        match reference.get() {
+            Some(id) => match ObjectEnt::from_any(self.root.get_ent(id)) {
+                Some(object) => Formal::Object(object),
+                None => Formal::Other,
+            },
+            None => Formal::Unresolved,
+        }
+    }
+
+    /// The interface object of a formal, which can be a part of the object
+    /// (`port.element`, `port(0)`) and can be converted (`conversion(port)`).
+    fn formal(&self, name: &Name) -> Formal<'a> {
+        match name {
+            Name::Designator(designator) => self.formal_of(&designator.reference),
+            Name::Selected(prefix, suffix) => match self.formal(&prefix.item) {
+                object @ Formal::Object(_) => object,
+                // `pkg.conversion`
+                _ => self.formal_of(&suffix.item.reference),
+            },
+            Name::Slice(prefix, _) => self.formal(&prefix.item),
+            Name::CallOrIndexed(call) => match self.formal(&call.name.item) {
+                Formal::Other => match call.parameters.items.as_slice() {
+                    [AssociationElement {
+                        formal: None,
+                        actual:
+                            WithTokenSpan {
+                                item:
+                                    ActualPart::Expression(ConditionalExpression::Simple(
+                                        Expression::Name(converted),
+                                    )),
+                                ..
+                            },
+                    }] => self.formal(converted),
+                    _ => Formal::Other,
+                },
+                formal => formal,
+            },
+            _ => Formal::Other,
+        }
+    }
+}
+
 impl Searcher for DeadCodeSearcher<'_> {
     fn search_pos_with_ref(
         &mut self,
@@ -153,7 +205,8 @@ impl Searcher for DeadCodeSearcher<'_> {
         //
         // - out/buffer port or parameter → actual is written (driven by the
         //   connected component or subprogram)
-        // - inout port or parameter → actual is both read and written
+        // - inout port or parameter, port with a mode view → actual is both
+        //   read and written
         // - in port/parameter, generic → actual is read (default search)
         // - formal present but unresolved → conservative: treat as read+write
         //   to avoid false "never assigned" diagnostics when the entity or
@@ -165,27 +218,20 @@ impl Searcher for DeadCodeSearcher<'_> {
         }
 
         let write_kind = if let Some(formal) = &assoc.formal {
-            match formal.item.get_suffix_reference() {
-                Some(id) => {
-                    let ent = self.root.get_ent(id);
-                    match ObjectEnt::from_any(ent).map(|obj| &obj.object().iface) {
-                        Some(Some(ObjectInterface::Port(mode)))
-                        | Some(Some(ObjectInterface::Parameter(mode))) => match mode {
-                            InterfaceMode::Simple(Mode::Out)
-                            | InterfaceMode::Simple(Mode::Buffer) => WriteKind::WriteOnly,
-                            InterfaceMode::Simple(Mode::InOut) => WriteKind::ReadWrite,
-                            _ => WriteKind::ReadOnly,
-                        },
-                        _ => WriteKind::ReadOnly,
-                    }
-                }
-                None => {
-                    // Formal is present but unresolved (e.g. the instantiated
-                    // entity or component could not be found). Be conservative
-                    // and treat the actual as both read and written to avoid
-                    // false positives.
-                    WriteKind::ReadWrite
-                }
+            match self.formal(&formal.item) {
+                Formal::Object(object) => match object.mode() {
+                    Some(InterfaceMode::Simple(Mode::Out | Mode::Buffer)) => WriteKind::WriteOnly,
+                    Some(InterfaceMode::Simple(Mode::InOut)) => WriteKind::ReadWrite,
+                    // The elements have their own modes, which are not analysed.
+                    Some(InterfaceMode::View(_)) => WriteKind::ReadWrite,
+                    _ => WriteKind::ReadOnly,
+                },
+                Formal::Other => WriteKind::ReadOnly,
+                // Formal is present but unresolved (e.g. the instantiated
+                // entity or component could not be found). Be conservative
+                // and treat the actual as both read and written to avoid
+                // false positives.
+                Formal::Unresolved => WriteKind::ReadWrite,
             }
         } else {
             // No formal (positional association or index expression).
@@ -2574,6 +2620,325 @@ end architecture;",
         check_issues(
             &issues,
             &[(get_ent(&root, code.s1("result")), UnusedKind::NeverRead)],
+        );
+    }
+
+    const BUS: &str = "
+package bus_pkg is
+  type bus_t is record
+    valid : bit;
+    ready : bit;
+  end record;
+  type bus_array_t is array (natural range <>) of bus_t;
+
+  view master_view of bus_t is
+    valid : out;
+    ready : in;
+  end view;
+  alias slave_view is master_view'converse;
+end package;
+
+use work.bus_pkg.all;
+
+entity source is
+  port (
+    m : view master_view
+  );
+end entity;
+
+architecture a of source is
+begin
+  m.valid <= m.ready;
+end architecture;
+
+use work.bus_pkg.all;
+
+entity sink is
+  port (
+    s : view slave_view of bus_t
+  );
+end entity;
+
+architecture a of sink is
+begin
+  s.ready <= s.valid;
+end architecture;
+";
+
+    fn view_builder() -> LibraryBuilder {
+        let mut builder = LibraryBuilder::with_standard(crate::VHDLStandard::VHDL2019);
+        builder.code("libname", BUS);
+        builder
+    }
+
+    /// The elements of a view have their own modes → the actual is read and written
+    #[test]
+    fn signal_connected_to_ports_with_a_mode_view() {
+        let mut builder = view_builder();
+        builder.code(
+            "libname",
+            "
+use work.bus_pkg.all;
+
+entity sources is
+  port (
+    ms : view (master_view) of bus_array_t(0 to 1)
+  );
+end entity;
+
+architecture a of sources is
+begin
+  ms(0).valid <= ms(1).ready;
+  ms(1).valid <= ms(0).ready;
+end architecture;
+
+use work.bus_pkg.all;
+
+entity ent is
+end entity;
+
+architecture a of ent is
+  component sink is
+    port (
+      s : view slave_view
+    );
+  end component;
+
+  signal link, comp_link, alone : bus_t;
+  signal links : bus_array_t(0 to 1);
+begin
+  source_inst : entity work.source
+    port map (m => link);
+  sink_inst : entity work.sink
+    port map (s => link);
+
+  comp_source_inst : entity work.source
+    port map (m => comp_link);
+  comp_sink_inst : component sink
+    port map (s => comp_link);
+
+  alone_inst : entity work.source
+    port map (m => alone);
+
+  sources_inst : entity work.sources
+    port map (ms => links);
+end architecture;",
+        );
+
+        let (root, diagnostics) = builder.get_analyzed_root();
+        check_no_diagnostics(&diagnostics);
+
+        let lib = root.get_lib(&root.symbol_utf8("libname")).unwrap();
+        check_issues(&find_issues(&root, lib, "ent"), &[]);
+    }
+
+    #[test]
+    fn port_with_a_mode_view_passed_on_to_an_instance() {
+        let mut builder = view_builder();
+        builder.code(
+            "libname",
+            "
+use work.bus_pkg.all;
+
+entity ent is
+  port (
+    m : view master_view;
+    s : view slave_view
+  );
+end entity;
+
+architecture a of ent is
+begin
+  source_inst : entity work.source
+    port map (m => m);
+  sink_inst : entity work.sink
+    port map (s => s);
+end architecture;",
+        );
+
+        let (root, diagnostics) = builder.get_analyzed_root();
+        check_no_diagnostics(&diagnostics);
+
+        let lib = root.get_lib(&root.symbol_utf8("libname")).unwrap();
+        check_issues(&find_issues(&root, lib, "ent"), &[]);
+    }
+
+    #[test]
+    fn signal_connected_to_an_element_of_a_port_with_a_mode_view() {
+        let mut builder = view_builder();
+        builder.code(
+            "libname",
+            "
+use work.bus_pkg.all;
+
+entity ent is
+end entity;
+
+architecture a of ent is
+  signal valid, ready : bit;
+begin
+  source_inst : entity work.source
+    port map (m.valid => valid, m.ready => ready);
+  sink_inst : entity work.sink
+    port map (s.valid => valid, s.ready => ready);
+end architecture;",
+        );
+
+        let (root, diagnostics) = builder.get_analyzed_root();
+        check_no_diagnostics(&diagnostics);
+
+        let lib = root.get_lib(&root.symbol_utf8("libname")).unwrap();
+        check_issues(&find_issues(&root, lib, "ent"), &[]);
+    }
+
+    /// The mode is that of the port, also when a part of it is associated
+    #[test]
+    fn signal_connected_to_a_part_of_a_port() {
+        let mut builder = LibraryBuilder::new();
+        let code = builder.code(
+            "libname",
+            "
+package pkg is
+  type rec_t is record
+    a : bit;
+    b : bit;
+  end record;
+end package;
+
+use work.pkg.all;
+
+entity sub is
+  port (
+    rec_out : out rec_t;
+    vec_out : out bit_vector(0 to 1);
+    rec_in  : in rec_t;
+    vec_in  : in bit_vector(0 to 1)
+  );
+end entity;
+
+architecture a of sub is
+begin
+  rec_out <= rec_in;
+  vec_out <= vec_in;
+end architecture;
+
+use work.pkg.all;
+
+entity ent is
+  port (
+    o : out bit
+  );
+end entity;
+
+architecture a of ent is
+  signal elem_read, elem_unread : bit;
+  signal index_read, index_unread : bit;
+  signal elem_undriven, index_undriven : bit;
+  signal elem_driven, index_driven : bit;
+begin
+  inst : entity work.sub
+    port map (
+      rec_out.a => elem_read,
+      rec_out.b => elem_unread,
+      vec_out(0) => index_read,
+      vec_out(1) => index_unread,
+      rec_in.a => elem_undriven,
+      rec_in.b => elem_driven,
+      vec_in(0) => index_undriven,
+      vec_in(1) => index_driven
+    );
+  o <= elem_read and index_read;
+  elem_driven <= '0';
+  index_driven <= '0';
+end architecture;",
+        );
+
+        let (root, diagnostics) = builder.get_analyzed_root();
+        check_no_diagnostics(&diagnostics);
+
+        let lib = root.get_lib(&root.symbol_utf8("libname")).unwrap();
+        check_issues(
+            &find_issues(&root, lib, "ent"),
+            &[
+                (
+                    get_ent(&root, code.s1("elem_unread")),
+                    UnusedKind::NeverRead,
+                ),
+                (
+                    get_ent(&root, code.s1("index_unread")),
+                    UnusedKind::NeverRead,
+                ),
+                (
+                    get_ent(&root, code.s1("elem_undriven")),
+                    UnusedKind::Uninitialized,
+                ),
+                (
+                    get_ent(&root, code.s1("index_undriven")),
+                    UnusedKind::Uninitialized,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn signal_connected_to_a_converted_port() {
+        let mut builder = LibraryBuilder::new();
+        let code = builder.code(
+            "libname",
+            "
+package pkg is
+  function invert(arg : bit) return bit;
+end package;
+
+package body pkg is
+  function invert(arg : bit) return bit is
+  begin
+    return not arg;
+  end function;
+end package body;
+
+entity sub is
+  port (
+    a : out bit;
+    b : out bit_vector(0 to 1);
+    c : out natural
+  );
+end entity;
+
+architecture a of sub is
+begin
+  a <= '0';
+  b <= \"00\";
+  c <= 0;
+end architecture;
+
+entity ent is
+  port (
+    o : out bit
+  );
+end entity;
+
+architecture a of ent is
+  signal by_function, by_slice : bit;
+  signal by_type : real;
+begin
+  inst : entity work.sub
+    port map (
+      work.pkg.invert(a) => by_function,
+      work.pkg.invert(b(0)) => by_slice,
+      real(c) => by_type
+    );
+  o <= by_function and by_slice;
+end architecture;",
+        );
+
+        let (root, diagnostics) = builder.get_analyzed_root();
+        check_no_diagnostics(&diagnostics);
+
+        let lib = root.get_lib(&root.symbol_utf8("libname")).unwrap();
+        check_issues(
+            &find_issues(&root, lib, "ent"),
+            &[(get_ent(&root, code.s1("by_type")), UnusedKind::NeverRead)],
         );
     }
 }
