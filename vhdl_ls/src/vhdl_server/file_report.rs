@@ -580,7 +580,8 @@ lib.exclude = ['src/old/**/*.vhd']
         ] {
             let result = fx.run(EXPLAIN_PATH, vec![argument.clone()]);
             assert_eq!(result["file"]["status"], "analyzed", "{argument}");
-            assert_eq!(result["file"]["path"], fx.path("src/top.vhd"));
+            let path = result["file"]["path"].as_str().unwrap();
+            assert_eq!(Path::new(path), fx.root.join("src/top.vhd"));
         }
     }
 

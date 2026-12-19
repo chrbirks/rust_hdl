@@ -1481,7 +1481,7 @@ lib.exclude = ['src/old/*.vhd']
         assert_eq!(
             json,
             serde_json::json!({
-                "path": fx.path("src/a.vhd"),
+                "path": clean(&fx.path("src/a.vhd")),
                 "status": "analyzed",
                 "libraries": [{
                     "library": "lib",
@@ -1516,7 +1516,7 @@ lib.exclude = ['src/old/*.vhd']
             status(&inventory, &fx.path("src/old/b.vhd")).to_string(),
             format!(
                 "{}: excluded\n  included by library 'lib' pattern '{}'\n  excluded by library 'lib' pattern '{}'\n",
-                fx.path("src/old/b.vhd").display(),
+                clean(&fx.path("src/old/b.vhd")).display(),
                 fx.path("src/**/*.vhd").display(),
                 fx.path("src/old/*.vhd").display(),
             )
