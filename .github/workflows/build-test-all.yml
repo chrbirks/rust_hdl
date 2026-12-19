@@ -63,11 +63,9 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-${{ matrix.target }}-${{ matrix.rust }}-${{ matrix.crate.name }}-${{ hashFiles('**/Cargo.lock') }}
 
-      - uses: awalsh128/cache-apt-pkgs-action@5902b33ae29014e6ca012c5d8025d4346556bd40  # v1.5.0
+      - name: Install musl-tools # provides musl-gcc
         if: matrix.os == 'ubuntu-latest'
-        with:
-          packages: musl-tools # provides musl-gcc
-          version: 1.0
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build
         run: cargo build --manifest-path ${{ matrix.crate.name }}/Cargo.toml --release --target ${{ matrix.target }}
