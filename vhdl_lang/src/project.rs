@@ -10,6 +10,7 @@ use crate::ast::DesignFile;
 use crate::completion::{list_completion_options, CompletionItem};
 use crate::config::Config;
 use crate::lint::dead_code::UnusedDeclarationsLinter;
+use crate::lint::length_mismatch::LengthMismatchLinter;
 use crate::lint::sensitivity_list::SensitivityListLinter;
 use crate::named_entity::EntRef;
 use crate::signature_help::{signature_help, SignatureHelp};
@@ -25,6 +26,7 @@ use vhdl_lang::Token;
 struct Linters {
     unused_declarations: Option<UnusedDeclarationsLinter>,
     sensitivity_list: Option<SensitivityListLinter>,
+    length_mismatch: Option<LengthMismatchLinter>,
 }
 
 pub struct Project {
@@ -57,9 +59,14 @@ impl Project {
         self.lint.sensitivity_list = Some(SensitivityListLinter::default());
     }
 
+    pub fn enable_length_mismatch_linting(&mut self) {
+        self.lint.length_mismatch = Some(LengthMismatchLinter::default());
+    }
+
     pub fn enable_all_linters(&mut self) {
         self.enable_unused_declaration_detection();
         self.enable_sensitivity_list_linting();
+        self.enable_length_mismatch_linting();
     }
 
     /// Create instance from given configuration.
@@ -274,6 +281,10 @@ impl Project {
         }
 
         if let Some(ref mut lint) = self.lint.sensitivity_list {
+            lint.lint(&self.root, &self.config, &analyzed_units, &mut diagnostics);
+        }
+
+        if let Some(ref mut lint) = self.lint.length_mismatch {
             lint.lint(&self.root, &self.config, &analyzed_units, &mut diagnostics);
         }
 

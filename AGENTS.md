@@ -46,7 +46,7 @@ Fuzzing lives in `fuzz/` (separate manifest, `cargo fuzz run parser ...`).
 
 ## vhdl_lang / vhdl_ls architecture
 
-- `vhdl_lang`: `syntax/` (parser) → `ast/` → `analysis/` (name resolution, type checking, overload resolution; one file per construct) with results recorded in `named_entity/`. `project.rs` drives multi-library analysis configured from `vhdl_ls.toml`; `config.rs` parses that file. Diagnostics and error codes live in `data/`. Additional lints (dead code, sensitivity lists) in `lint/`.
+- `vhdl_lang`: `syntax/` (parser) → `ast/` → `analysis/` (name resolution, type checking, overload resolution; one file per construct) with results recorded in `named_entity/`. `project.rs` drives multi-library analysis configured from `vhdl_ls.toml`; `config.rs` parses that file. Diagnostics and error codes live in `data/`. Additional lints (dead code, sensitivity lists, array length mismatches) in `lint/`.
 - Semantic tests are in `vhdl_lang/src/analysis/tests/` and use helpers from `util.rs` (build a small project from VHDL snippets and assert diagnostics).
 - `vhdl_ls`: LSP server; request handlers are split by feature in `src/vhdl_server/`.
 

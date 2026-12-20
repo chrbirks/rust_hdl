@@ -23,7 +23,7 @@ mod scope;
 mod semantic;
 mod sequential;
 mod standard;
-mod static_expression;
+pub(crate) mod static_expression;
 mod subprogram;
 mod target;
 mod types;

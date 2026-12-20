@@ -191,6 +191,9 @@ unused = 'error' # Upgrade the 'unused' diagnostic to the 'error' severity
 never_read = 'warning' # Warn about signals/variables that are assigned but never read
 uninitialized = 'error' # Flag signals/variables/ports that are read but never assigned
 unnecessary_work_library = false # Disable linting for the 'library work;' statement
+length_mismatch = 'error' # Arrays of statically different lengths, e.g. in assignments, port maps, case choices or operands of 'and' and '='
+index_out_of_range = 'error' # Static indices and slice bounds outside an array's range, e.g. a(8) on a(7 downto 0)
+slice_direction_mismatch = 'error' # Slices against the array's direction, e.g. a(0 to 3) on a(7 downto 0)
 ```
 
 ## Debugging which files are analyzed

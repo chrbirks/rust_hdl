@@ -470,6 +470,46 @@ pub enum ErrorCode {
     /// Both signals `x` and `y` are specified in the process, but only x is read.
     SuperfluousInSensitivityList,
 
+    /// One-dimensional arrays of different lengths where the lengths must match:
+    /// a value and the object it is assigned to, an initial value and its object,
+    /// a return value and the return type, the operands of a logical or matching
+    /// operator, or an actual and its formal in a port, generic or parameter
+    /// association. Also reported for `=` and `/=` on arrays of different lengths, whose
+    /// result is then constant. Only reported when both lengths are statically known.
+    ///
+    /// # Example
+    /// ```vhdl
+    /// signal a : std_logic_vector(7 downto 0);
+    /// signal b : std_logic_vector(3 downto 0);
+    /// -- ...
+    /// a <= b; -- a has 8 elements, b has 4
+    /// if a = b then -- always false
+    /// inst: entity work.foo generic map (WIDTH => 8) port map (data => b);
+    /// ```
+    LengthMismatch,
+
+    /// An index or a slice bound that is statically outside the index range of the array
+    /// object it is applied to. Only reported when the index and the range are statically known.
+    ///
+    /// # Example
+    /// ```vhdl
+    /// signal a : std_logic_vector(7 downto 0);
+    /// -- ...
+    /// b <= a(8); -- 8 is outside 7 downto 0
+    /// ```
+    IndexOutOfRange,
+
+    /// A slice whose discrete range has the opposite direction to the index range of the
+    /// array object it is applied to.
+    ///
+    /// # Example
+    /// ```vhdl
+    /// signal a : std_logic_vector(7 downto 0);
+    /// -- ...
+    /// b <= a(0 to 3); -- should be a(3 downto 0)
+    /// ```
+    SliceDirectionMismatch,
+
     // Misc
     /// An internal error that signifies that some precondition within vhdl_lang wasn't met.
     /// If an error with this error code occurs,
@@ -559,7 +599,10 @@ impl Default for SeverityMap {
             | UnnecessaryWorkLibrary
             | UnassociatedContext
             | MissingInSensitivityList
-            | SuperfluousInSensitivityList => Some(Warning),
+            | SuperfluousInSensitivityList
+            | LengthMismatch
+            | IndexOutOfRange
+            | SliceDirectionMismatch => Some(Warning),
             Internal => Some(Error),
             Related => Some(Hint)
         };

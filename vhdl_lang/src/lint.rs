@@ -5,4 +5,6 @@
 // Copyright (c) 2022, Olof Kraigher olof.kraigher@gmail.com
 
 pub mod dead_code;
+pub mod length_mismatch;
 pub mod sensitivity_list;
+pub mod static_eval;
