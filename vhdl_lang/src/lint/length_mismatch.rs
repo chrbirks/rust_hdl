@@ -261,7 +261,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn length_of_discrete_range(&self, range: &DiscreteRange) -> Option<Poly> {
+    pub(crate) fn length_of_discrete_range(&self, range: &DiscreteRange) -> Option<Poly> {
         match range {
             DiscreteRange::Range(range) | DiscreteRange::Discrete(_, Some(range)) => {
                 self.length_of_range(range)
@@ -279,7 +279,9 @@ impl<'a> Model<'a> {
                 return self.length_of_scalar_type(aliased.id());
             }
             match self.decl(id)?.as_ref() {
-                DeclInfo::EnumType(count) => Some(Poly::constant(i64::try_from(*count).ok()?)),
+                DeclInfo::EnumType(literals) => {
+                    Some(Poly::constant(i64::try_from(literals.len()).ok()?))
+                }
                 DeclInfo::Subtype(subtype) if subtype.constraint.is_none() => {
                     self.length_of_scalar_type(subtype.type_mark.item.get_suffix_reference()?)
                 }
@@ -289,7 +291,7 @@ impl<'a> Model<'a> {
     }
 
     /// The length of an array subtype indication.
-    fn length_of_subtype(&self, subtype: &SubtypeIndication) -> Option<Poly> {
+    pub(crate) fn length_of_subtype(&self, subtype: &SubtypeIndication) -> Option<Poly> {
         match &subtype.constraint {
             Some(constraint) => match &constraint.item {
                 SubtypeConstraint::Array(ranges, _) => match ranges.as_slice() {
@@ -399,7 +401,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn length_of_object(&self, id: EntityId) -> Option<Poly> {
+    pub(crate) fn length_of_object(&self, id: EntityId) -> Option<Poly> {
         self.nested(|| match self.decl(id)?.as_ref() {
             DeclInfo::Object { subtype, init } => self.length_of_subtype(subtype).or_else(|| {
                 // `init` is only kept for constants

@@ -16,6 +16,7 @@ use crate::named_entity::EntRef;
 use crate::signature_help::{signature_help, SignatureHelp};
 use crate::standard::VHDLStandard;
 use crate::syntax::VHDLParser;
+use crate::type_tree::{type_tree, TypeTree};
 use crate::{data::*, EntHierarchy, EntityId};
 use fnv::{FnvHashMap, FnvHashSet};
 use std::collections::hash_map::Entry;
@@ -408,6 +409,11 @@ impl Project {
     /// The signatures of the call or map aspect that the cursor is in
     pub fn signature_help(&self, source: &Source, cursor: Position) -> Option<SignatureHelp> {
         signature_help(&self.root, source, cursor, self.library_of(source))
+    }
+
+    /// The expanded type of an object, record element, alias, type or subtype
+    pub fn type_tree(&self, ent: EntRef<'_>) -> Option<TypeTree> {
+        type_tree(&self.root, ent)
     }
 
     pub fn entity_id_from_raw(&self, raw: usize) -> Option<EntityId> {

@@ -261,6 +261,49 @@ for both `eglot` and `lsp-mode`:
 
 Call them from a buffer that is connected to `vhdl_ls`.
 
+## Expanded types
+
+Hovering a signal, variable, constant, port, generic, record element, alias, type or subtype shows its declaration
+followed by the expanded type: the elements of records and arrays, what subtypes and aliases resolve to, and widths.
+
+```
+signal bus_s : axi_t;
+
+bus_s : axi_t                                          -- 74 bits + 2 unsized
+├─ aw    : aw_t                                        -- 41 bits
+│  ├─ addr  : addr_t = std_logic_vector(31 downto 0)   -- 32 bits
+│  ├─ len   : unsigned(C_LEN_W - 1 downto 0)           -- 8 bits
+│  └─ valid : std_logic
+├─ data  : word_array_t(0 to 3) = array (natural range <>) of word_t  -- 32 bits
+│  └─ element : word_t = std_logic_vector(7 downto 0)  -- 8 bits
+├─ state : state_t = (idle, busy, done)
+├─ count : natural
+└─ ready : boolean
+```
+
+Types from the libraries `std` and `ieee` are not expanded. Widths count `bit`, `boolean` and `std_ulogic` as one bit
+and stay symbolic when they depend on generics (`-- 2*G_W + 9 bits`). The total `N bits + k unsized + m unknown`
+counts separately the scalars that have no width defined by the language (integers, user enumerations, reals,
+access types, …) and the parts whose width could not be worked out, such as a range that calls a function. The tree is
+only added when it tells more than the declaration, and is cut at 40 lines in the hover.
+
+The command `vhdl_ls.describeType` gives the full tree. Its argument is `{"path": ..., "line": ..., "character": ...}`
+with a 0-based LSP position; it returns `text` (the declaration and the tree), `declaration` and `tree` (the nodes with
+`label`, `subtype`, `resolved`, `bits` and `children`, or null), or `error` and `text`.
+
+For Emacs, [`vhdl_ls/editors/emacs/vhdl-ls-types.el`](vhdl_ls/editors/emacs/vhdl-ls-types.el) calls it for point:
+
+```elisp
+(add-to-list 'load-path "/path/to/rust_hdl/vhdl_ls/editors/emacs")
+(require 'vhdl-ls-types)
+;; M-x vhdl-ls-describe-type   show the type at point (C-u: in the buffer *vhdl-ls type*)
+```
+
+The text is shown in a child frame at point if the `posframe` package is installed, and disappears with the next
+command; a tree that is too long for the frame goes to the buffer instead. Set `vhdl-ls-types-display` to `buffer` to
+always use the buffer. lsp-ui-doc cuts the hover popup at `lsp-ui-doc-max-height` lines (13 by default), so raise
+that variable to see larger trees in the popup.
+
 ## Ignoring errors
 
 You can use the comment-pair `-- vhdl_ls off` and `-- vhdl_ls on` to conditionally disable and re-enable parsing of

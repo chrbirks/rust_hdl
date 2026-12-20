@@ -15,9 +15,9 @@ use crate::analysis::DesignRoot;
 use crate::ast::search::{DeclarationItem, FoundDeclaration, Search, SearchState, Searcher};
 use crate::ast::{
     AbstractLiteral, AliasDeclaration, ArrayIndex, AttributeDesignator, AttributeName,
-    ConditionalExpression, DiscreteRange, ElementAssociation, Expression, HasUnitId,
-    InterfaceTypeIndication, Literal, ModeIndication, Name, ObjectClass, Operator, Range,
-    SubprogramSpecification, SubtypeIndication, TypeDefinition, UnitKey,
+    ConditionalExpression, DiscreteRange, ElementAssociation, EnumerationLiteral, Expression,
+    HasUnitId, InterfaceTypeIndication, Literal, ModeIndication, Name, ObjectClass, Operator,
+    Range, SubprogramSpecification, SubtypeIndication, TypeDefinition, UnitKey,
 };
 use crate::ast::{
     ConcurrentStatement, InterfaceDeclaration, InterfaceObjectDeclaration, InterfaceType,
@@ -273,10 +273,15 @@ pub(crate) enum DeclInfo {
     /// Array type; `index` is set only for a one-dimensional constrained array.
     ArrayType {
         index: Option<DiscreteRange>,
+        indexes: Vec<ArrayIndex>,
         element: SubtypeIndication,
     },
+    /// Integer or floating-point type
     IntegerType(Range),
-    EnumType(usize),
+    PhysicalType(Range),
+    EnumType(Vec<EnumerationLiteral>),
+    AccessType(SubtypeIndication),
+    FileType(Name),
     /// The entity of a configuration declaration
     Configuration(EntityId),
     Function {
@@ -381,10 +386,21 @@ impl Searcher for DeclIndexer {
                         [ArrayIndex::Discrete(range)] => Some(range.item.clone()),
                         _ => None,
                     },
+                    indexes: indexes.clone(),
                     element: element.clone(),
                 }),
                 TypeDefinition::Numeric(range) => Some(DeclInfo::IntegerType(range.clone())),
-                TypeDefinition::Enumeration(literals) => Some(DeclInfo::EnumType(literals.len())),
+                TypeDefinition::Physical(physical) => {
+                    Some(DeclInfo::PhysicalType(physical.range.clone()))
+                }
+                TypeDefinition::Enumeration(literals) => Some(DeclInfo::EnumType(
+                    literals
+                        .iter()
+                        .map(|literal| literal.tree.item.clone())
+                        .collect(),
+                )),
+                TypeDefinition::Access(subtype) => Some(DeclInfo::AccessType(subtype.clone())),
+                TypeDefinition::File(name) => Some(DeclInfo::FileType(name.item.clone())),
                 _ => None,
             }),
             DeclarationItem::SubprogramDecl(SubprogramSpecification::Function(function)) => self

@@ -19,12 +19,14 @@ pub const LIST_EXCLUDED_FILES: &str = "vhdl_ls.listExcludedFiles";
 pub const EXPLAIN_PATH: &str = "vhdl_ls.explainPath";
 
 pub const RELOAD_PROJECT: &str = "vhdl_ls.reloadProject";
+pub const DESCRIBE_TYPE: &str = "vhdl_ls.describeType";
 
-pub const COMMANDS: [&str; 4] = [
+pub const COMMANDS: [&str; 5] = [
     LIST_ANALYZED_FILES,
     LIST_EXCLUDED_FILES,
     EXPLAIN_PATH,
     RELOAD_PROJECT,
+    DESCRIBE_TYPE,
 ];
 
 const CONFIG_CHANGED: &str = "The configuration on disk differs from the one that the running \
@@ -398,6 +400,7 @@ impl VHDLServer {
             EXPLAIN_PATH => self
                 .explain_args(&params.arguments)
                 .map(|args| state.explain_path(&args)),
+            DESCRIBE_TYPE => self.describe_type_command(&params.arguments),
             command => Err(format!("unknown command: {command}")),
         };
         Some(result.unwrap_or_else(|err| {
@@ -570,7 +573,8 @@ lib.exclude = ['src/old/**/*.vhd']
                 LIST_ANALYZED_FILES,
                 LIST_EXCLUDED_FILES,
                 EXPLAIN_PATH,
-                RELOAD_PROJECT
+                RELOAD_PROJECT,
+                DESCRIBE_TYPE
             ]
         );
     }

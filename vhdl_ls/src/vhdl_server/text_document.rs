@@ -10,6 +10,9 @@ use lsp_types::{
 };
 use vhdl_lang::{Message, Source};
 
+/// The most lines of the type tree shown in a hover
+const HOVER_TREE_LINES: usize = 40;
+
 impl VHDLServer {
     pub fn text_document_did_open_notification(&mut self, params: &DidOpenTextDocumentParams) {
         let TextDocumentItem { uri, text, .. } = &params.text_document;
@@ -162,7 +165,8 @@ impl VHDLServer {
             .project
             .find_declaration(&source, from_lsp_pos(params.position))?;
 
-        let value = self.project.format_declaration(ent)?;
+        // One string: lsp-ui-doc drops language-tagged parts of a MarkedString array
+        let value = self.describe(ent)?.text(Some(HOVER_TREE_LINES));
 
         Some(Hover {
             contents: HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
@@ -219,5 +223,58 @@ impl VHDLServer {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vhdl_server::type_tree::tests::TypeFixture;
+    use lsp_types::{
+        HoverContents, LanguageString, MarkedString, Position, TextDocumentIdentifier,
+        TextDocumentPositionParams,
+    };
+    use pretty_assertions::assert_eq;
+
+    #[test]
+    fn hover_shows_the_type_tree() {
+        let mut fx = TypeFixture::new();
+        let uri = fx.uri.clone();
+        let mut hover = |line: u32, character: u32| {
+            let hover = fx.server.text_document_hover(&TextDocumentPositionParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                position: Position { line, character },
+            })?;
+            match hover.contents {
+                HoverContents::Scalar(MarkedString::LanguageString(LanguageString {
+                    language,
+                    value,
+                })) => {
+                    assert_eq!(language, "vhdl");
+                    Some(value)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+
+        assert_eq!(
+            hover(8, 10).unwrap(),
+            "\
+signal pair_s : pair_t;
+
+pair_s : pair_t                       -- 5 bits
+├─ lo : std_logic_vector(3 downto 0)  -- 4 bits
+└─ hi : std_logic"
+        );
+        // Nothing to add
+        assert_eq!(hover(9, 10).unwrap(), "signal plain_s : std_logic;");
+
+        let big = hover(TypeFixture::BIG_LINE, 10).unwrap();
+        assert!(
+            big.starts_with("signal big_s : big_t;\n\nbig_s : big_t "),
+            "{big}"
+        );
+        let tree: Vec<&str> = big.lines().skip(2).collect();
+        assert_eq!(tree.len(), 40);
+        assert_eq!(tree.last(), Some(&"… 12 more lines"));
     }
 }

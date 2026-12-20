@@ -12,6 +12,7 @@ mod rename;
 pub(crate) mod semantic_tokens;
 mod signature_help;
 mod text_document;
+mod type_tree;
 mod workspace;
 
 use lsp_types::*;

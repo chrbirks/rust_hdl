@@ -28,6 +28,7 @@ mod completion;
 mod formatting;
 mod signature_help;
 mod standard;
+mod type_tree;
 
 pub use crate::config::{Case, Config, LibraryConfig, ResolvedFiles};
 pub use crate::data::{
@@ -53,3 +54,4 @@ pub use crate::syntax::{
 pub use completion::{list_completion_options, CompletionItem};
 pub use signature_help::{signature_help, SignatureHelp, SignatureInformation};
 pub use standard::VHDLStandard;
+pub use type_tree::{TypeNode, TypeTree};
