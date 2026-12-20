@@ -763,3 +763,51 @@ end entity sub;
     );
     check_no_diagnostics(&builder.analyze());
 }
+
+#[test]
+fn nested_view_reference() {
+    let mut builder = LibraryBuilder::with_standard(VHDL2019);
+    let code = builder.code(
+        "libname",
+        "\
+package pkg is
+    type inner_t is record
+        a : bit;
+    end record;
+    type inner_arr_t is array (natural range <>) of inner_t;
+    type outer_t is record
+        one : inner_t;
+        many : inner_arr_t(0 to 1);
+        other : inner_t;
+    end record;
+
+    view inner_v of inner_t is
+        a : in;
+    end view;
+    view outer_v of outer_t is
+        one : view inner_v;
+        many : view (inner_v);
+        other : view inner_v'converse;
+    end view;
+end package;
+    ",
+    );
+    let (root, diag) = builder.get_analyzed_root();
+    check_no_diagnostics(&diag);
+    let declaration = code.s1("view inner_v of").s1("inner_v");
+    let uses = [
+        code.s1("view inner_v;").s1("inner_v"),
+        code.s1("view (inner_v)").s1("inner_v"),
+        code.s1("view inner_v'converse").s1("inner_v"),
+    ];
+    for name in uses.iter() {
+        assert_eq!(
+            root.search_reference(code.source(), name.start())
+                .and_then(|ent| ent.declaration().decl_pos().cloned()),
+            Some(declaration.pos())
+        );
+    }
+    let mut references = vec![declaration.pos()];
+    references.extend(uses.iter().map(|name| name.pos()));
+    assert_eq!(root.find_all_references_pos(&declaration.pos()), references);
+}

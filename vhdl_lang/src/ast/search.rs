@@ -1459,7 +1459,10 @@ impl Search for ModeViewElement {
                 .search_pos_with_ref(ctx, name.pos(ctx), &name.decl)
                 .or_not_found());
         }
-        NotFound
+        match &self.mode {
+            ElementMode::Simple(_) => NotFound,
+            ElementMode::Record(name) | ElementMode::Array(name) => name.search(ctx, searcher),
+        }
     }
 }
 
