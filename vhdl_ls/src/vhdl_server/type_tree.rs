@@ -266,12 +266,12 @@ pair_s : pair_t                       -- 5 bits
             format!("no declaration at {path}:1001:1")
         );
         // A file that is not part of the project
-        let result = fx.run(vec![
-            json!({ "path": "/no/such/file.vhd", "line": 0, "character": 0 }),
-        ]);
+        let missing = Path::new(&path).with_file_name("missing.vhd");
+        let missing = missing.to_str().unwrap();
+        let result = fx.run(vec![json!({ "path": missing, "line": 0, "character": 0 })]);
         assert_eq!(
             error(result),
-            "not a file of the project: /no/such/file.vhd"
+            format!("not a file of the project: {missing}")
         );
         // Bad arguments
         for (arguments, expected) in [
