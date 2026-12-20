@@ -20,7 +20,8 @@ use crate::ast::{
     Range, SubprogramSpecification, SubtypeIndication, TypeDefinition, UnitKey,
 };
 use crate::ast::{
-    ConcurrentStatement, InterfaceDeclaration, InterfaceObjectDeclaration, InterfaceType,
+    ConcurrentStatement, ElementMode, InterfaceDeclaration, InterfaceObjectDeclaration,
+    InterfaceType, ModeViewIndicationKind,
 };
 use crate::data::{HasSource, Source, Symbol};
 use crate::named_entity::{AnyEntKind, ObjectInterface, Overloaded, OverloadedEnt, Type, TypeEnt};
@@ -262,8 +263,19 @@ pub(crate) enum DeclInfo {
         subtype: SubtypeIndication,
         default: Option<ConditionalExpression>,
     },
+    /// Port with a mode view
+    ViewInterface {
+        view: Name,
+        array: bool,
+        subtype: Option<SubtypeIndication>,
+    },
     RecordElement {
         subtype: SubtypeIndication,
+    },
+    /// Mode view with the modes of its elements
+    View {
+        subtype: SubtypeIndication,
+        elements: Vec<(Symbol, ElementMode)>,
     },
     Alias {
         subtype: Option<SubtypeIndication>,
@@ -418,6 +430,21 @@ impl Searcher for DeclIndexer {
                     })
                 }
             }
+            DeclarationItem::View(view) => self.insert(&decl, || {
+                Some(DeclInfo::View {
+                    subtype: view.typ.clone(),
+                    elements: view
+                        .elements
+                        .iter()
+                        .flat_map(|element| {
+                            element
+                                .names
+                                .iter()
+                                .map(|name| (name.tree.item.clone(), element.mode.clone()))
+                        })
+                        .collect(),
+                })
+            }),
             DeclarationItem::Configuration(config) => self.insert(&decl, || {
                 Some(DeclInfo::Configuration(
                     config.entity_name.item.get_suffix_reference()?,
@@ -949,7 +976,14 @@ fn interface_info(object: &InterfaceObjectDeclaration) -> Option<DeclInfo> {
             }),
             _ => None,
         },
-        _ => None,
+        ModeIndication::View(view) => Some(DeclInfo::ViewInterface {
+            view: view.name.item.clone(),
+            array: view.kind == ModeViewIndicationKind::Array,
+            subtype: view
+                .subtype_indication
+                .as_ref()
+                .map(|(_, subtype)| subtype.clone()),
+        }),
     }
 }
 

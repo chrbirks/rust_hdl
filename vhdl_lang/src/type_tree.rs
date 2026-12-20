@@ -12,7 +12,10 @@
 //! the name as written.
 
 use crate::analysis::DesignRoot;
-use crate::ast::{Designator, EnumerationLiteral, SubtypeConstraint, SubtypeIndication};
+use crate::ast::{
+    AttributeDesignator, Designator, ElementMode, EnumerationLiteral, Mode, Name,
+    SubtypeConstraint, SubtypeIndication,
+};
 use crate::lint::static_eval::{DeclCache, DeclInfo, Model, Poly};
 use crate::named_entity::{AnyEntKind, Type, TypeEnt};
 use crate::{EntRef, EntityId};
@@ -35,6 +38,8 @@ pub struct TypeTree {
 pub struct TypeNode {
     /// Object or element name, `element` for array elements, or the type name
     pub label: String,
+    /// Mode of a port or element with a mode view: `out`, `view v of`, …
+    pub mode: Option<String>,
     /// The subtype indication as written; empty when the root is a type
     pub subtype: String,
     /// What the subtype resolves to, one entry per `=`
@@ -48,6 +53,7 @@ impl TypeNode {
     fn new(label: String, subtype: String) -> TypeNode {
         TypeNode {
             label,
+            mode: None,
             subtype,
             resolved: Vec::new(),
             bits: None,
@@ -56,10 +62,10 @@ impl TypeNode {
     }
 
     fn text(&self, label_width: usize) -> String {
-        let mut text = if self.subtype.is_empty() {
-            self.label.clone()
-        } else {
-            format!("{:<label_width$} : {}", self.label, self.subtype)
+        let mut text = match &self.mode {
+            _ if self.subtype.is_empty() => self.label.clone(),
+            Some(mode) => format!("{:<label_width$} : {mode} {}", self.label, self.subtype),
+            None => format!("{:<label_width$} : {}", self.label, self.subtype),
         };
         for resolved in self.resolved.iter() {
             text.push_str(" = ");
@@ -137,7 +143,7 @@ fn render_children<'n>(
     }
 }
 
-/// The type tree of an object, record element, object alias, type or subtype.
+/// The type tree of an object, record element, object alias, mode view, type or subtype.
 pub(crate) fn type_tree(root: &DesignRoot, ent: EntRef<'_>) -> Option<TypeTree> {
     let mut cache = DeclCache::default();
     let model = Model::new(root, &mut cache);
@@ -229,6 +235,13 @@ impl Built {
     }
 }
 
+/// The mode view that gives the modes of the elements of a record
+#[derive(Clone, Copy)]
+struct ViewRef {
+    id: EntityId,
+    converse: bool,
+}
+
 struct Builder<'m, 'a> {
     model: &'m Model<'a>,
     /// Types being expanded, to stop recursive types
@@ -246,13 +259,21 @@ impl<'a> Builder<'_, 'a> {
             AnyEntKind::Object(object) => object.subtype.type_mark(),
             AnyEntKind::DeferredConstant(subtype)
             | AnyEntKind::ElementDeclaration(subtype)
-            | AnyEntKind::File(subtype) => subtype.type_mark(),
+            | AnyEntKind::File(subtype)
+            | AnyEntKind::View(subtype) => subtype.type_mark(),
             AnyEntKind::InterfaceFile(typ) => *typ,
             AnyEntKind::ObjectAlias { type_mark, .. }
             | AnyEntKind::ExternalAlias { type_mark, .. } => *type_mark,
             AnyEntKind::Type(_) => {
                 let typ = TypeEnt::from_any(ent)?;
-                return Some(self.subtype_node(label, String::new(), Some(typ), Vec::new(), 0));
+                return Some(self.subtype_node(
+                    label,
+                    String::new(),
+                    Some(typ),
+                    Vec::new(),
+                    None,
+                    0,
+                ));
             }
             _ => return None,
         };
@@ -264,14 +285,27 @@ impl<'a> Builder<'_, 'a> {
                 DeclInfo::Object { subtype, .. }
                 | DeclInfo::Interface { subtype, .. }
                 | DeclInfo::RecordElement { subtype }
+                | DeclInfo::View { subtype, .. }
                 | DeclInfo::Alias {
+                    subtype: Some(subtype),
+                    ..
+                }
+                | DeclInfo::ViewInterface {
                     subtype: Some(subtype),
                     ..
                 },
             ) => Some(subtype),
             _ => None,
         };
-        Some(match written {
+        let (mode, view) = match (ent.kind(), decl.as_deref()) {
+            (AnyEntKind::View(_), _) => (None, self.view_of_ent(ent, false, 0)),
+            (_, Some(DeclInfo::ViewInterface { view, array, .. })) => (
+                Some(view_mode(view, *array, false)),
+                self.view_of_name(view, false, 0),
+            ),
+            _ => (None, None),
+        };
+        let mut built = match written {
             Some(subtype) => {
                 let typ = self.type_of(subtype).unwrap_or(type_mark);
                 self.subtype_node(
@@ -279,6 +313,7 @@ impl<'a> Builder<'_, 'a> {
                     subtype.to_string(),
                     Some(typ),
                     own_constraint(subtype),
+                    view,
                     0,
                 )
             }
@@ -287,9 +322,76 @@ impl<'a> Builder<'_, 'a> {
                 type_mark.designator().to_string(),
                 Some(type_mark),
                 Vec::new(),
+                view,
                 0,
             ),
-        })
+        };
+        built.node.mode = mode;
+        Some(built)
+    }
+
+    /// The view that `name` denotes, through aliases and `'converse`.
+    fn view_of_name(&self, name: &Name, converse: bool, chain: usize) -> Option<ViewRef> {
+        if chain > MAX_CHAIN {
+            return None;
+        }
+        match name {
+            Name::Attribute(attr) => match attr.attr.item {
+                AttributeDesignator::Converse => {
+                    self.view_of_name(&attr.name.item, !converse, chain + 1)
+                }
+                _ => None,
+            },
+            _ => self.view_of_ent(self.model.ent_of_name(name)?, converse, chain + 1),
+        }
+    }
+
+    fn view_of_ent(&self, ent: EntRef<'a>, converse: bool, chain: usize) -> Option<ViewRef> {
+        match self.model.decl(ent.id()).as_deref()? {
+            DeclInfo::View { .. } => Some(ViewRef {
+                id: ent.id(),
+                converse,
+            }),
+            DeclInfo::Alias { name, .. } => self.view_of_name(name, converse, chain),
+            _ => None,
+        }
+    }
+
+    /// The mode that `view` gives the record element `elem`, and the view of its own elements.
+    fn element_mode(
+        &self,
+        view: Option<ViewRef>,
+        elem: &Designator,
+    ) -> (Option<String>, Option<ViewRef>) {
+        let Some(view) = view else {
+            return (None, None);
+        };
+        let decl = self.model.decl(view.id);
+        let Some(DeclInfo::View { elements, .. }) = decl.as_deref() else {
+            return (None, None);
+        };
+        let mode = elements.iter().find_map(|(name, mode)| {
+            matches!(elem, Designator::Identifier(elem) if elem == name).then_some(mode)
+        });
+        match mode {
+            Some(ElementMode::Simple(mode)) => {
+                let mode = match (mode.item, view.converse) {
+                    (Mode::In, true) => Mode::Out,
+                    (Mode::Out | Mode::Buffer, true) => Mode::In,
+                    (mode, _) => mode,
+                };
+                (Some(mode.to_string()), None)
+            }
+            Some(ElementMode::Record(name)) => (
+                Some(view_mode(&name.item, false, view.converse)),
+                self.view_of_name(&name.item, view.converse, 0),
+            ),
+            Some(ElementMode::Array(name)) => (
+                Some(view_mode(&name.item, true, view.converse)),
+                self.view_of_name(&name.item, view.converse, 0),
+            ),
+            None => (None, None),
+        }
     }
 
     fn type_of(&self, subtype: &SubtypeIndication) -> Option<TypeEnt<'a>> {
@@ -303,6 +405,7 @@ impl<'a> Builder<'_, 'a> {
         written: String,
         typ: Option<TypeEnt<'a>>,
         constraints: Vec<SubtypeConstraint>,
+        view: Option<ViewRef>,
         depth: usize,
     ) -> Built {
         let node = TypeNode::new(label, written);
@@ -314,7 +417,7 @@ impl<'a> Builder<'_, 'a> {
             return Built::name_only(node);
         }
         self.path.push(typ.id());
-        let built = self.walk(node, typ, constraints, depth);
+        let built = self.walk(node, typ, constraints, view, depth);
         self.path.pop();
         built
     }
@@ -325,6 +428,7 @@ impl<'a> Builder<'_, 'a> {
         mut node: TypeNode,
         typ: TypeEnt<'a>,
         mut constraints: Vec<SubtypeConstraint>,
+        view: Option<ViewRef>,
         depth: usize,
     ) -> Built {
         let mut show = !is_library_type(typ);
@@ -361,6 +465,7 @@ impl<'a> Builder<'_, 'a> {
                         indexes.len(),
                         *elem_type,
                         &constraints,
+                        view,
                         show,
                         depth,
                     );
@@ -388,13 +493,16 @@ impl<'a> Builder<'_, 'a> {
                             Some(DeclInfo::RecordElement { subtype }) => Some(subtype),
                             _ => None,
                         };
-                        let child = self.element(
+                        let (mode, elem_view) = self.element_mode(view, elem.designator());
+                        let mut child = self.element(
                             elem.designator().to_string(),
                             indication,
                             elem.type_mark(),
                             inherited,
+                            elem_view,
                             depth,
                         );
+                        child.node.mode = mode;
                         size = size.add(&child.size);
                         if show {
                             node.children.push(child.node);
@@ -458,6 +566,7 @@ impl<'a> Builder<'_, 'a> {
         dimensions: usize,
         elem_type: TypeEnt<'a>,
         constraints: &[SubtypeConstraint],
+        view: Option<ViewRef>,
         show: bool,
         depth: usize,
     ) -> Built {
@@ -504,7 +613,14 @@ impl<'a> Builder<'_, 'a> {
             SubtypeConstraint::Array(_, Some(element)) => Some(element.item.clone()),
             _ => None,
         });
-        let child = self.element("element".to_owned(), element, elem_type, inherited, depth);
+        let child = self.element(
+            "element".to_owned(),
+            element,
+            elem_type,
+            inherited,
+            view,
+            depth,
+        );
 
         let size = match &length {
             Some(length) => child.size.times(length),
@@ -530,6 +646,7 @@ impl<'a> Builder<'_, 'a> {
         indication: Option<&SubtypeIndication>,
         type_mark: TypeEnt<'a>,
         inherited: Option<SubtypeConstraint>,
+        view: Option<ViewRef>,
         depth: usize,
     ) -> Built {
         let (mut written, typ, own) = match indication {
@@ -546,7 +663,7 @@ impl<'a> Builder<'_, 'a> {
             constraints.push(inherited);
         }
         constraints.extend(own);
-        self.subtype_node(label, written, Some(typ), constraints, depth + 1)
+        self.subtype_node(label, written, Some(typ), constraints, view, depth + 1)
     }
 
     fn format_size(&self, size: &Size) -> Option<String> {
@@ -578,6 +695,22 @@ fn own_constraint(subtype: &SubtypeIndication) -> Vec<SubtypeConstraint> {
         .iter()
         .map(|constraint| constraint.item.clone())
         .collect()
+}
+
+/// `view v of` as in a port declaration; `converse` is that of the enclosing view.
+fn view_mode(name: &Name, array: bool, converse: bool) -> String {
+    let name = match name {
+        Name::Attribute(attr) if converse && attr.attr.item == AttributeDesignator::Converse => {
+            attr.name.item.to_string()
+        }
+        _ if converse => format!("{name}'converse"),
+        _ => name.to_string(),
+    };
+    if array {
+        format!("view ({name}) of")
+    } else {
+        format!("view {name} of")
+    }
 }
 
 fn format_literals(literals: &[EnumerationLiteral]) -> String {
@@ -1044,25 +1177,200 @@ q : q_t  -- 1 bit + 1 unknown
         );
     }
 
+    const VIEWS: &str = "
+library ieee;
+use ieee.std_logic_1164.all;
+
+package pkg is
+    type state_t is (idle, busy, done);
+    type meta_t is record
+        id : std_logic_vector(3 downto 0);
+        state : state_t;
+    end record;
+    view meta_v of meta_t is
+        id, state : out;
+    end view;
+    type axis_t is record
+        tdata : std_logic_vector(31 downto 0);
+        tvalid : std_logic;
+        tready : std_logic;
+        clk : std_logic;
+        meta : meta_t;
+    end record;
+    view axis_v of axis_t is
+        tdata : out;
+        tvalid : buffer;
+        tready : in;
+        clk : inout;
+        meta : view meta_v;
+    end view;
+    alias axis_cv is axis_v'converse;
+    alias axis_ccv is axis_cv'converse;
+    type axis_arr_t is array (natural range <>) of axis_t;
+    type pair_t is record
+        a : axis_arr_t(0 to 1);
+        b : axis_t;
+    end record;
+    view pair_v of pair_t is
+        a : view (axis_v);
+        b : view axis_cv;
+    end view;
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+use work.pkg.all;
+
+entity ent is
+    port (
+        m_p : view axis_v of axis_t;
+        n_p : view axis_v;
+        s_p : view axis_v'converse of axis_t;
+        arr_p : view (axis_v) of axis_arr_t(0 to 3);
+        pair_p : view pair_v
+    );
+end entity;
+";
+
+    fn view_builder() -> (LibraryBuilder, Code) {
+        let mut builder = LibraryBuilder::with_standard(crate::VHDLStandard::VHDL2019);
+        builder.add_std_logic_1164();
+        let code = builder.code("libname", VIEWS);
+        check_clean(&builder);
+        (builder, code)
+    }
+
+    /// Rendered without the alignment of the annotations.
+    fn unaligned_at(builder: &LibraryBuilder, code: &Code, name: &str) -> String {
+        render_at(builder, code, name)
+            .lines()
+            .map(|line| match line.split_once("  -- ") {
+                Some((text, bits)) => format!("{}  -- {bits}", text.trim_end()),
+                None => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn indent(tree: &str, prefix: &str) -> String {
+        tree.lines()
+            .map(|line| format!("{prefix}{line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    const AXIS_V: &str = "\
+├─ tdata  : out std_logic_vector(31 downto 0)  -- 32 bits
+├─ tvalid : buffer std_logic
+├─ tready : in std_logic
+├─ clk    : inout std_logic
+└─ meta   : view meta_v of meta_t  -- 4 bits + 1 unsized
+   ├─ id    : out std_logic_vector(3 downto 0)  -- 4 bits
+   └─ state : out state_t = (idle, busy, done)";
+
+    const AXIS_CV: &str = "\
+├─ tdata  : in std_logic_vector(31 downto 0)  -- 32 bits
+├─ tvalid : in std_logic
+├─ tready : out std_logic
+├─ clk    : inout std_logic
+└─ meta   : view meta_v'converse of meta_t  -- 4 bits + 1 unsized
+   ├─ id    : in std_logic_vector(3 downto 0)  -- 4 bits
+   └─ state : in state_t = (idle, busy, done)";
+
+    #[test]
+    fn mode_views() {
+        let (builder, code) = view_builder();
+        let check = |name: &str, expected: String| {
+            assert_eq!(unaligned_at(&builder, &code, name), expected, "{name}");
+        };
+        check(
+            "axis_v",
+            format!("axis_v : axis_t  -- 39 bits + 1 unsized\n{AXIS_V}"),
+        );
+        check(
+            "axis_cv",
+            format!("axis_cv : axis_t  -- 39 bits + 1 unsized\n{AXIS_CV}"),
+        );
+        // The converse of a converse
+        check(
+            "axis_ccv",
+            format!("axis_ccv : axis_t  -- 39 bits + 1 unsized\n{AXIS_V}"),
+        );
+        // Annotations are aligned as in other trees
+        assert_eq!(
+            render_at(&builder, &code, "meta_v"),
+            "\
+meta_v : meta_t                              -- 4 bits + 1 unsized
+├─ id    : out std_logic_vector(3 downto 0)  -- 4 bits
+└─ state : out state_t = (idle, busy, done)"
+        );
+    }
+
+    #[test]
+    fn ports_with_a_mode_view() {
+        let (builder, code) = view_builder();
+        let check = |name: &str, expected: String| {
+            assert_eq!(unaligned_at(&builder, &code, name), expected, "{name}");
+        };
+        check(
+            "m_p",
+            format!("m_p : view axis_v of axis_t  -- 39 bits + 1 unsized\n{AXIS_V}"),
+        );
+        check(
+            "n_p",
+            format!("n_p : view axis_v of axis_t  -- 39 bits + 1 unsized\n{AXIS_V}"),
+        );
+        check(
+            "s_p",
+            format!("s_p : view axis_v'converse of axis_t  -- 39 bits + 1 unsized\n{AXIS_CV}"),
+        );
+        check(
+            "arr_p",
+            format!(
+                "\
+arr_p : view (axis_v) of axis_arr_t(0 to 3) = array (natural range <>) of axis_t  -- 156 bits + 4 unsized
+└─ element : axis_t  -- 39 bits + 1 unsized
+{}",
+                indent(AXIS_V, "   ")
+            ),
+        );
+        check(
+            "pair_p",
+            format!(
+                "\
+pair_p : view pair_v of pair_t  -- 117 bits + 3 unsized
+├─ a : view (axis_v) of axis_arr_t(0 to 1) = array (natural range <>) of axis_t  -- 78 bits + 2 unsized
+│  └─ element : axis_t  -- 39 bits + 1 unsized
+{}
+└─ b : view axis_cv of axis_t  -- 39 bits + 1 unsized
+{}",
+                indent(AXIS_V, "│     "),
+                indent(AXIS_CV, "   ")
+            ),
+        );
+    }
+
     /// Cut the code at many places and ask for the tree at every position.
     #[test]
     fn truncated_code_does_not_panic() {
-        let source = AXI
+        let axi = AXI
             .replace("use ieee.numeric_std.all;", "")
             .replace("unsigned", "std_logic_vector");
-        let chars: Vec<char> = source.chars().collect();
-        for cut in (0..chars.len()).step_by(37) {
-            let text: String = chars[..cut].iter().collect();
-            let mut builder = LibraryBuilder::new();
-            builder.add_std_logic_1164();
-            let code = builder.code("libname", &text);
-            let (root, _) = builder.get_analyzed_root();
-            for (line, content) in text.lines().enumerate() {
-                for character in 0..=content.chars().count() {
-                    let pos = crate::Position::new(line as u32, character as u32);
-                    if let Some(ent) = root.search_reference(code.source(), pos) {
-                        if let Some(tree) = type_tree(&root, ent) {
-                            tree.render(Some(40));
+        for source in [axi.as_str(), VIEWS] {
+            let chars: Vec<char> = source.chars().collect();
+            for cut in (0..chars.len()).step_by(37) {
+                let text: String = chars[..cut].iter().collect();
+                let mut builder = LibraryBuilder::with_standard(crate::VHDLStandard::VHDL2019);
+                builder.add_std_logic_1164();
+                let code = builder.code("libname", &text);
+                let (root, _) = builder.get_analyzed_root();
+                for (line, content) in text.lines().enumerate() {
+                    for character in 0..=content.chars().count() {
+                        let pos = crate::Position::new(line as u32, character as u32);
+                        if let Some(ent) = root.search_reference(code.source(), pos) {
+                            if let Some(tree) = type_tree(&root, ent) {
+                                tree.render(Some(40));
+                            }
                         }
                     }
                 }

@@ -205,12 +205,14 @@ pair_s : pair_t                       -- 5 bits
 └─ hi : std_logic",
                 "tree": {
                     "label": "pair_s",
+                    "mode": null,
                     "subtype": "pair_t",
                     "resolved": [],
                     "bits": "5 bits",
                     "children": [
                         {
                             "label": "lo",
+                            "mode": null,
                             "subtype": "std_logic_vector(3 downto 0)",
                             "resolved": [],
                             "bits": "4 bits",
@@ -218,6 +220,7 @@ pair_s : pair_t                       -- 5 bits
                         },
                         {
                             "label": "hi",
+                            "mode": null,
                             "subtype": "std_logic",
                             "resolved": [],
                             "bits": null,

@@ -263,8 +263,9 @@ Call them from a buffer that is connected to `vhdl_ls`.
 
 ## Expanded types
 
-Hovering a signal, variable, constant, port, generic, record element, alias, type or subtype shows its declaration
-followed by the expanded type: the elements of records and arrays, what subtypes and aliases resolve to, and widths.
+Hovering a signal, variable, constant, port, generic, record element, alias, mode view, type or subtype shows its
+declaration followed by the expanded type: the elements of records and arrays, what subtypes and aliases resolve to,
+and widths.
 
 ```
 signal bus_s : axi_t;
@@ -287,9 +288,24 @@ counts separately the scalars that have no width defined by the language (intege
 access types, …) and the parts whose width could not be worked out, such as a range that calls a function. The tree is
 only added when it tells more than the declaration, and is cut at 40 lines in the hover.
 
+A VHDL-2019 mode view, and a port that has one, also show the mode of each element. For the converse of a view the
+modes are those seen from the other side:
+
+```
+port s_axis : view axis_v'converse of axis_t;
+
+s_axis : view axis_v'converse of axis_t        -- 38 bits + 1 unsized
+├─ tdata  : in std_logic_vector(31 downto 0)   -- 32 bits
+├─ tvalid : in std_logic
+├─ tready : out std_logic
+└─ meta   : view meta_v'converse of meta_t     -- 4 bits + 1 unsized
+   ├─ id    : in std_logic_vector(3 downto 0)  -- 4 bits
+   └─ state : in state_t = (idle, busy, done)
+```
+
 The command `vhdl_ls.describeType` gives the full tree. Its argument is `{"path": ..., "line": ..., "character": ...}`
 with a 0-based LSP position; it returns `text` (the declaration and the tree), `declaration` and `tree` (the nodes with
-`label`, `subtype`, `resolved`, `bits` and `children`, or null), or `error` and `text`.
+`label`, `mode`, `subtype`, `resolved`, `bits` and `children`, or null), or `error` and `text`.
 
 For Emacs, [`vhdl_ls/editors/emacs/vhdl-ls-types.el`](vhdl_ls/editors/emacs/vhdl-ls-types.el) calls it for point:
 
