@@ -1,0 +1,21 @@
+id = "replay-fsm"
+simulator = "nvc"
+standard = "2008"
+description = "Two-process record FSM; inputs recorded every clock."
+
+[[file]]
+library = "work"
+path = "fsm_pkg.vhd"
+role = "design"
+
+[[file]]
+library = "work"
+path = "fsm.vhd"
+role = "design"
+
+[replay]
+top = "fsm"
+library = "work"
+clock = "Clk"
+reset = "Rst"
+recording = "rec/inputs.csv"

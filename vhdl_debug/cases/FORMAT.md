@@ -47,6 +47,16 @@ reset = "Rst"                    # optional
 # What the engineer saw: an output that was wrong at a clock (0-based row
 # of the recording) and what it should have been. Values as in the CSV.
 symptom = { signal = "Out_Data", cycle = 1234, expected = "10100000" }
+# Inputs tied to a constant on the board and therefore not recorded.
+constants = { Coef_WrEna = "0" }
+# A RAM port reading the word another port writes at the same edge gets
+# "x" (unknown, default), "old" or "new" data. Set it to what the RAM
+# primitive does; VHDL simulators give old or new by process order.
+ram_collisions = "x"
+# Registers and RAM words without an initial value in the design start
+# "x" (unknown, default) or "zero" (FPGA power-up; not for comparing with
+# a simulator run, which starts at 'U').
+power_up = "x"
 ```
 
 A replay case has no `[[file]]` role other than `design` for the replayed
@@ -68,7 +78,12 @@ A VUnit test passes when `vunit_results` in the output path contains
 
 CSV, one row per rising edge of `clock`, header = port names. Values are
 binary strings MSB first, `X` for an unknown bit. A held-back probe file has
-the same shape with internal signal names (`u_core.r.cnt`).
+the same shape with internal signal names (`u_core.r.cnt`, `g(3).u.s` for a
+generate iteration, `mem(2).x` for an array element); enumeration values may
+also be written as literals.
+
+`vhdl-debug replay CASE` rebuilds every signal from the recording, see
+`vhdl-debug replay --help`.
 
 ## Answers (never inside a case directory, never shown to builders)
 

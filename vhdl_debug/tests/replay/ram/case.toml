@@ -1,0 +1,26 @@
+id = "replay-ram"
+simulator = "nvc"
+standard = "2008"
+description = "Two RAM banks in a generate, a ROM and a write counter."
+
+[[file]]
+library = "work"
+path = "ram_pkg.vhd"
+role = "design"
+
+[[file]]
+library = "work"
+path = "ram_bank.vhd"
+role = "design"
+
+[[file]]
+library = "work"
+path = "ram.vhd"
+role = "design"
+
+[replay]
+top = "ram"
+library = "work"
+clock = "Clk"
+reset = "Rst"
+recording = "rec/inputs.csv"

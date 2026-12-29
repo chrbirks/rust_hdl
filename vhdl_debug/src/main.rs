@@ -14,6 +14,7 @@ mod drivers;
 mod llm;
 mod locate;
 mod mutate;
+mod replay;
 mod score;
 mod sim;
 mod tokens;
@@ -111,6 +112,28 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Rebuilds every internal signal of a recorded-input capture.
+    Replay {
+        case: PathBuf,
+        /// Held-back internal values (CSV, one row per clock) to compare.
+        #[arg(long)]
+        probes: Option<PathBuf>,
+        /// Write a waveform of every signal.
+        #[arg(long)]
+        vcd: Option<PathBuf>,
+        /// Write every signal per clock as CSV.
+        #[arg(long)]
+        csv: Option<PathBuf>,
+        /// Print the summary as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Write a simulation case that replays the recording in a testbench.
+        #[arg(long)]
+        make_bench: Option<PathBuf>,
+        /// Keep intermediate files (netlist, libraries) in this directory.
+        #[arg(long)]
+        work: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -177,6 +200,26 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Drivers { case, signal, json } => drivers_cmd(&case, signal, json),
+        Command::Replay {
+            case,
+            probes,
+            vcd,
+            csv,
+            json,
+            make_bench,
+            work,
+        } => {
+            let opts = replay::Options {
+                probes,
+                vcd,
+                csv,
+                json,
+                make_bench,
+                work,
+            };
+            let ok = replay::run(&case, &opts)?;
+            std::process::exit(i32::from(!ok));
+        }
         Command::Score {
             cases,
             answers,

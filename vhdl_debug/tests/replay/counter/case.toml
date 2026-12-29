@@ -1,0 +1,20 @@
+id = "replay-counter"
+simulator = "nvc"
+standard = "2008"
+description = "Counter with synchronous reset; inputs recorded every clock."
+
+[[file]]
+library = "work"
+path = "counter.vhd"
+role = "design"
+
+[replay]
+top = "counter"
+library = "work"
+generics = { Width_g = "8" }
+clock = "Clk"
+reset = "Rst"
+recording = "rec/inputs.csv"
+
+# Bench that produced the recording and the held-back probes.
+# nvc -a ../common/replay_tb_pkg.vhd counter.vhd tb_counter.vhd -e tb_counter -r

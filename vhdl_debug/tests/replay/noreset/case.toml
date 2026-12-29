@@ -1,0 +1,15 @@
+id = "replay-noreset"
+simulator = "nvc"
+standard = "2008"
+description = "No reset: some bits stay unknown forever."
+
+[[file]]
+library = "work"
+path = "noreset.vhd"
+role = "design"
+
+[replay]
+top = "noreset"
+library = "work"
+clock = "Clk"
+recording = "rec/inputs.csv"

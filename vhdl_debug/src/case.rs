@@ -79,6 +79,17 @@ pub struct Replay {
     pub reset: Option<String>,
     #[serde(default)]
     pub symptom: Option<Symptom>,
+    /// Inputs held at a constant on the board and so not recorded.
+    #[serde(default)]
+    pub constants: BTreeMap<String, String>,
+    /// Read of a RAM word another port writes at the same edge: "x"
+    /// (unknown, default), "old" or "new" data.
+    #[serde(default)]
+    pub ram_collisions: Option<String>,
+    /// Register and RAM contents at power-up where the design gives none:
+    /// "x" (unknown, default) or "zero" (as on most FPGAs).
+    #[serde(default)]
+    pub power_up: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
