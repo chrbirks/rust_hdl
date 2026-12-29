@@ -15,10 +15,10 @@
 
 use crate::case::{Case, Role, Test};
 use crate::coverage::{ochiai, LineHits};
-use crate::mutate::{mutants, Mutant};
+use crate::mutate::{mutants, secondary_unit, Mutant};
 use crate::sim::{Outcome, RunOptions, Workspace};
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -50,7 +50,7 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fix {
     pub what: String,
     pub family: String,
@@ -58,9 +58,12 @@ pub struct Fix {
     /// Passing tests still passing with the fix, and their number.
     pub kept: usize,
     pub of: usize,
+    /// File as written in the case, and its full text with the fix.
+    pub file: PathBuf,
+    pub patched: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     pub file: PathBuf,
     pub line: u32,
@@ -73,7 +76,7 @@ pub struct Candidate {
     pub fixes: Vec<Fix>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub case: String,
     pub failing_test: String,
@@ -298,6 +301,8 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
                     diff: diff(case.rel(file), &sources[file], &m.apply(&sources[file])),
                     kept: *kept,
                     of: *of,
+                    file: case.rel(file).to_path_buf(),
+                    patched: String::from_utf8_lossy(&m.apply(&sources[file])).into_owned(),
                 });
             }
         }
@@ -419,16 +424,46 @@ fn try_mutant(
     failure: &str,
     timeout: Duration,
 ) -> Trial {
-    let Some(sf) = case.files.iter().find(|f| f.path == file) else {
+    let Some(idx) = case.files.iter().position(|f| f.path == file) else {
         return Trial::NoCompile;
     };
+    let sf = &case.files[idx];
     let dir = w.dir.join("mut");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(file.file_name().unwrap());
-    if std::fs::write(&path, m.apply(src)).is_err() || w.analyse(sf, &path).is_err() {
-        let _ = w.analyse(sf, file);
-        return Trial::NoCompile;
-    }
+    // Restores the workspace to the original sources.
+    let restore: Box<dyn Fn(&Workspace) + '_> = match secondary_unit(src, &m.edits) {
+        Some((new, orig)) => {
+            if std::fs::write(&path, new).is_err() || w.analyse(sf, &path).is_err() {
+                let _ = std::fs::write(&path, &orig);
+                let _ = w.analyse(sf, &path);
+                return Trial::NoCompile;
+            }
+            let path = path.clone();
+            Box::new(move |w: &Workspace| {
+                let _ = std::fs::write(&path, &orig);
+                let _ = w.analyse(sf, &path);
+            })
+        }
+        None => {
+            // A primary unit changed: everything after it must be analysed again.
+            let later = &case.files[idx + 1..];
+            let all_later = move |w: &Workspace| {
+                for f in later {
+                    let _ = w.analyse(f, &f.path);
+                }
+            };
+            if std::fs::write(&path, m.apply(src)).is_err() || w.analyse(sf, &path).is_err() {
+                let _ = w.analyse(sf, file);
+                return Trial::NoCompile;
+            }
+            all_later(w);
+            Box::new(move |w: &Workspace| {
+                let _ = w.analyse(sf, file);
+                all_later(w);
+            })
+        }
+    };
     let opts = RunOptions {
         timeout: Some(timeout),
         ..Default::default()
@@ -437,6 +472,9 @@ fn try_mutant(
         let r = w.run(failing, &opts)?;
         if !r.passed {
             let sig = failure_signature(&r.log);
+            if std::env::var_os("VHDL_DEBUG_LOG").is_some() {
+                eprintln!("--- {}\n{}", m.what, r.log);
+            }
             return Ok(if sig == failure && !r.timed_out {
                 Trial::Same
             } else {
@@ -454,7 +492,7 @@ fn try_mutant(
             of: passing.len(),
         })
     })();
-    let _ = w.analyse(sf, file);
+    restore(w);
     res.unwrap_or(Trial::NoCompile)
 }
 

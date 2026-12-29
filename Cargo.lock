@@ -1803,7 +1803,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "pretty_assertions",
  "regex",
  "serde",
  "serde_json",

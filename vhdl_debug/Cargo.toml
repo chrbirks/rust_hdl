@@ -23,6 +23,3 @@ serde_json.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 vhdl_syntax.workspace = true
-
-[dev-dependencies]
-pretty_assertions.workspace = true

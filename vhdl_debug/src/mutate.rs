@@ -448,6 +448,56 @@ pub fn mutants(src: &[u8], lines: &BTreeSet<u32>) -> Vec<Mutant> {
     out
 }
 
+/// The design unit holding every edit, if it is an architecture or package
+/// body, as text with the lines before it blanked.
+///
+/// Analysing only that unit keeps the entity or package (and everything
+/// depending on it) valid, so nothing else needs analysing again.
+pub fn secondary_unit(src: &[u8], edits: &[Edit]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (file, _) = vhdl_syntax::parser::parse(src);
+    let lo = edits.iter().map(|e| e.start).min()?;
+    let hi = edits.iter().map(|e| e.end).max()?;
+    let unit = file.children().find(|u| {
+        let r = u.range();
+        u.kind() == NodeKind::DesignUnit && r.start <= lo && hi <= r.end
+    })?;
+    let secondary = unit.children().any(|c| {
+        c.kind() == NodeKind::ArchitectureBody
+            || c.kind() == NodeKind::PackageBody
+            || c.descendants()
+                .take(2)
+                .any(|d| matches!(d.kind(), NodeKind::ArchitectureBody | NodeKind::PackageBody))
+    });
+    if !secondary {
+        return None;
+    }
+    let r = unit.range();
+    let delta: isize = edits
+        .iter()
+        .map(|e| e.text.len() as isize - (e.end - e.start) as isize)
+        .sum();
+    let blank = |upto: usize| -> Vec<u8> {
+        src[..upto]
+            .iter()
+            .filter(|b| **b == b'\n')
+            .map(|_| b'\n')
+            .collect()
+    };
+    let m = Mutant {
+        line: 0,
+        edits: edits.to_vec(),
+        what: String::new(),
+        family: "",
+    };
+    let mutated = m.apply(src);
+    let end = (r.end as isize + delta) as usize;
+    let mut new = blank(r.start);
+    new.extend_from_slice(&mutated[r.start..end]);
+    let mut orig = blank(r.start);
+    orig.extend_from_slice(&src[r.clone()]);
+    Some((new, orig))
+}
+
 /// Moves a sequential statement to another place in the same list.
 ///
 /// Fixes of the kind "this check must come after that update" are common in
@@ -636,6 +686,31 @@ mod tests {
         assert!(m
             .iter()
             .any(|s| s.contains("begin\n  c := 3;\n  a := 1;\n  b := 2;\nend")));
+    }
+
+    #[test]
+    fn architecture_only() {
+        let src =
+            "library ieee;\nentity e is end;\narchitecture a of e is begin\n  b <= c;\nend;\n";
+        let at = src.find("c;").unwrap();
+        let e = Edit {
+            start: at,
+            end: at + 1,
+            text: "not c".into(),
+        };
+        let (new, orig) = secondary_unit(src.as_bytes(), &[e]).unwrap();
+        assert_eq!(
+            String::from_utf8(new).unwrap(),
+            "\n\narchitecture a of e is begin\n  b <= not c;\nend;"
+        );
+        assert!(String::from_utf8(orig).unwrap().ends_with("b <= c;\nend;"));
+        let at = src.find("e is end").unwrap();
+        let e = Edit {
+            start: at,
+            end: at + 1,
+            text: "f".into(),
+        };
+        assert!(secondary_unit(src.as_bytes(), &[e]).is_none());
     }
 
     #[test]

@@ -12,6 +12,7 @@ mod case;
 mod coverage;
 mod locate;
 mod mutate;
+mod score;
 mod sim;
 mod tokens;
 
@@ -54,6 +55,44 @@ enum Command {
         top: usize,
         #[arg(short, long)]
         verbose: bool,
+    },
+    /// Scores the debugger on cases with held-back answers; one row per case.
+    ///
+    /// Exits 0 only if every target is met.
+    Score {
+        /// Directory of case directories.
+        #[arg(long)]
+        cases: PathBuf,
+        /// Directory of `<id>.toml` answers.
+        #[arg(long)]
+        answers: PathBuf,
+        /// Root that answer paths (hidden tests) are relative to [default: parent of answers].
+        #[arg(long)]
+        hidden_root: Option<PathBuf>,
+        /// Where reports are cached (`<id>.json`).
+        #[arg(long)]
+        reports: PathBuf,
+        /// Other rankings to compare with, as NAME=DIR of `<id>.json`.
+        #[arg(long)]
+        baseline: Vec<String>,
+        /// Re-run cases even if a cached report exists.
+        #[arg(long)]
+        fresh: bool,
+        /// Only cases whose id contains this.
+        #[arg(long)]
+        only: Option<String>,
+        /// Cases scored in parallel.
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
+        /// Simulator runs in parallel per case.
+        #[arg(long, default_value_t = 3)]
+        workers: usize,
+        /// Time limit per case in seconds.
+        #[arg(long, default_value_t = 600)]
+        budget: u64,
+        /// Write rows as JSON here.
+        #[arg(long)]
+        json: Option<PathBuf>,
     },
 }
 
@@ -118,7 +157,106 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Score {
+            cases,
+            answers,
+            hidden_root,
+            reports,
+            baseline,
+            fresh,
+            only,
+            jobs,
+            workers,
+            budget,
+            json,
+        } => {
+            let ok = run_score(
+                cases,
+                answers,
+                hidden_root,
+                reports,
+                baseline,
+                fresh,
+                only,
+                jobs,
+                workers,
+                budget,
+                json,
+            )?;
+            std::process::exit(i32::from(!ok));
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_score(
+    cases: PathBuf,
+    answers: PathBuf,
+    hidden_root: Option<PathBuf>,
+    reports: PathBuf,
+    baseline: Vec<String>,
+    fresh: bool,
+    only: Option<String>,
+    jobs: usize,
+    workers: usize,
+    budget: u64,
+    json: Option<PathBuf>,
+) -> Result<bool> {
+    std::fs::create_dir_all(&reports)?;
+    let baselines: Vec<(String, PathBuf)> = baseline
+        .iter()
+        .map(|b| {
+            let (n, d) = b.split_once('=').unwrap_or((b, b));
+            (n.to_string(), PathBuf::from(d))
+        })
+        .collect();
+    let args = score::ScoreArgs {
+        cases,
+        answers,
+        hidden_root,
+        reports,
+        baselines: baselines.clone(),
+        fresh,
+        only,
+        opts: locate::Options {
+            workers,
+            time_budget: std::time::Duration::from_secs(budget),
+            ..Default::default()
+        },
+    };
+    let ids = score::case_ids(&args)?;
+    eprintln!("scoring {} cases", ids.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let rows = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(id) = ids.get(i) else { break };
+                let row = score::score_case(&args, id);
+                eprintln!(
+                    "[{}/{}] {} rank {:?} {:.0}s{}",
+                    i + 1,
+                    ids.len(),
+                    id,
+                    row.rank,
+                    row.seconds,
+                    row.error
+                        .as_deref()
+                        .map(|e| format!(" ERROR {e}"))
+                        .unwrap_or_default()
+                );
+                rows.lock().unwrap().push(row);
+            });
+        }
+    });
+    let mut rows = rows.into_inner().unwrap();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    if let Some(j) = json {
+        std::fs::write(j, serde_json::to_string_pretty(&rows)?)?;
+    }
+    let names: Vec<String> = baselines.into_iter().map(|(n, _)| n).collect();
+    Ok(score::summarise(&rows, &names))
 }
 
 fn print_report(r: &locate::Report, top: usize) {
