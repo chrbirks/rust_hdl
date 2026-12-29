@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 mod case;
 mod coverage;
+mod drivers;
 mod llm;
 mod locate;
 mod mutate;
@@ -101,6 +102,15 @@ enum Command {
         #[arg(long)]
         llm: bool,
     },
+    /// Ranks the lines driving the wrong signal, nearest first.
+    Drivers {
+        case: PathBuf,
+        /// The wrong signal (default: from the failing check).
+        #[arg(long)]
+        signal: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -166,6 +176,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Drivers { case, signal, json } => drivers_cmd(&case, signal, json),
         Command::Score {
             cases,
             answers,
@@ -270,6 +281,42 @@ fn run_score(
     }
     let names: Vec<String> = baselines.into_iter().map(|(n, _)| n).collect();
     Ok(score::summarise(&rows, &names))
+}
+
+fn drivers_cmd(case: &std::path::Path, signal: Vec<String>, json: bool) -> Result<()> {
+    let case = case::Case::load(case)?;
+    let wrong = if signal.is_empty() {
+        drivers::wrong_signals(&case, &drivers::failing_log(&case)?)
+    } else {
+        signal
+    };
+    let ranking = drivers::rank(&case, &drivers::distances(&case, &wrong)?);
+    if json {
+        let ranking: Vec<_> = ranking
+            .iter()
+            .map(|(f, l, d)| serde_json::json!({"file": case.rel(f), "line": l, "distance": d}))
+            .collect();
+        let out = serde_json::json!({"case": case.id, "wrong": wrong, "ranking": ranking});
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("case {}: wrong {}", case.id, wrong.join(", "));
+        let mut srcs = std::collections::HashMap::new();
+        for (i, (f, l, d)) in ranking.iter().enumerate() {
+            let src = srcs
+                .entry(f.clone())
+                .or_insert_with(|| std::fs::read(f).unwrap_or_default());
+            let text = locate::line_text(src, *l);
+            println!(
+                "{:>3}. {}:{}  d={}  [{}]",
+                i + 1,
+                case.rel(f).display(),
+                l,
+                d,
+                text
+            );
+        }
+    }
+    Ok(())
 }
 
 fn print_report(r: &locate::Report, top: usize) {
