@@ -288,6 +288,8 @@ pub fn vunit_runner_cfg(test_case: &str, out: &Path, tb_path: &Path) -> String {
     cfg.insert("enabled_test_cases", test_case.replace(',', ",,"));
     cfg.insert("output path", format!("{}/", out.display()));
     cfg.insert("tb path", format!("{}/", tb_path.display()));
+    // Fixed, so randomised benches repeat.
+    cfg.insert("seed", "0123456789abcdef".to_string());
     cfg.insert("use_color", "false".to_string());
     cfg.iter()
         .map(|(k, v)| format!("{} : {}", esc(k), esc(v)))

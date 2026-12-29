@@ -67,8 +67,8 @@ port of `top` (and optionally its outputs, as observed on the board).
 
 Copy the VUnit VHDL sources the bench needs into the case (role =
 `framework`, library `vunit_lib`). `python run.py --export-json out.json`
-gives the compile order. The runner sets `runner_cfg` itself from `vunit`;
-do not put it in `generics`.
+gives the compile order. The runner sets `runner_cfg` itself from `vunit`,
+with the fixed seed `0123456789abcdef`; do not put it in `generics`.
 
 A VUnit test passes when `vunit_results` in the output path contains
 `test_suite_done`. A plain bench passes when the simulator exits 0
@@ -100,6 +100,8 @@ replay = false              # true if the case is a recorded-input replay
 [[cause]]
 file = "rtl/core/neorv32_cpu_alu.vhd"   # path as in the case directory
 lines = [120, 121]                       # 1-based, pre-fix numbering
+also = [{ file = "rtl/core/neorv32_cpu.vhd", lines = [88] }]  # same cause elsewhere
+all_required = false        # true: the fix needs every place; any one is a hit
 
 # Traps only: the right answer is "not the design".
 trap = "testbench"          # "testbench", "generic", "simulator", "recording"

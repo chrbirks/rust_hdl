@@ -21,6 +21,10 @@ pub struct Cause {
     /// Other places of the same cause (a fix spanning files).
     #[serde(default)]
     pub also: Vec<Place>,
+    /// The fix needs every place of this cause; naming any one is a hit.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub all_required: bool,
     /// Written after `[[cause]]` in TOML, a top-level key lands here.
     #[serde(default)]
     pub hidden_tests: Option<PathBuf>,

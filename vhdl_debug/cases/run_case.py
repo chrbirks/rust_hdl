@@ -66,6 +66,7 @@ def run_test(sim, std, files, t, work, case_dir):
             "output path": str(out) + "/",
             "active python runner": True,
             "tb path": str(case_dir) + "/",
+            "seed": "0123456789abcdef",
         })
     lib = t["library"]
     if sim == "nvc":
