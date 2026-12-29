@@ -15,6 +15,7 @@
 
 use crate::case::{Case, Role, Simulator, Test};
 use crate::coverage::{ochiai, LineHits};
+use crate::drivers;
 use crate::llm;
 use crate::mutate::{mutants, secondary_unit, Mutant};
 use crate::sim::{Outcome, RunOptions, Workspace};
@@ -210,6 +211,13 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         .collect();
     let hits_of = |l: &(PathBuf, u32)| fail_hits.hits.get(l).copied().unwrap_or(0);
     // Ties: fewer executions first (rarely run code is more often the cause).
+    // Data-flow distance from the wrong signal breaks ties and nudges the score.
+    let wrong = drivers::wrong_signals(case, &fail_run.log);
+    let dist = drivers::distances(case, &wrong).unwrap_or_default();
+    let near = |l: &(PathBuf, u32)| dist.get(l).map_or(0.0, |d| 0.3 / (1.0 + *d as f64));
+    for (l, s) in &mut ranked {
+        *s += near(l);
+    }
     ranked.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap()

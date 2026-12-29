@@ -1543,7 +1543,6 @@ pub fn failing_log(case: &Case) -> Result<String> {
 }
 
 /// The simplest ranking: lines driving the wrong signal, nearest first.
-#[allow(dead_code)] // feature for other rankings
 pub fn baseline(case: &Case) -> Result<Vec<(PathBuf, u32)>> {
     let wrong = wrong_signals(case, &failing_log(case)?);
     let d = distances(case, &wrong)?;

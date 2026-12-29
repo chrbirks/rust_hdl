@@ -174,6 +174,18 @@ pub fn score_case(args: &ScoreArgs, id: &str) -> Row {
             row.baselines.insert(name.clone(), r);
         }
         let case_dir = args.cases.join(id);
+        // The simplest ranking: lines driving the wrong signal, nearest first.
+        let nearest = Case::load(&case_dir)
+            .and_then(|c| crate::drivers::baseline(&c))
+            .ok()
+            .and_then(|r| {
+                rank_of(
+                    r.iter()
+                        .map(|(f, l)| (f.strip_prefix(&case_dir).unwrap_or(f), *l)),
+                    &ans.causes,
+                )
+            });
+        row.baselines.insert("drivers".into(), nearest);
         let cached = args.reports.join(format!("{id}.json"));
         let report: Report = if !args.fresh && cached.exists() {
             serde_json::from_str(&std::fs::read_to_string(&cached)?)?
@@ -339,7 +351,9 @@ pub fn summarise(rows: &[Row], baselines: &[String]) -> bool {
         && tr.fix * 100 >= 50 * tr.n
         && tr.sure_right * 100 >= 95 * tr.sure
         && trap_bad == 0;
-    for b in baselines {
+    let mut names = vec!["drivers".to_string()];
+    names.extend(baselines.iter().cloned());
+    for b in &names {
         let bt = baseline_top1(real(), b);
         println!(
             "baseline {b:<13} real top1 {:5.1}% (tool {:5.1}%)",
@@ -349,7 +363,7 @@ pub fn summarise(rows: &[Row], baselines: &[String]) -> bool {
         ok &= tr.top1 > bt;
     }
     if baselines.is_empty() {
-        println!("no baselines given: the comparison target is not checked");
+        println!("no plain-Claude baseline given: that comparison is not checked");
         ok = false;
     }
     println!(
