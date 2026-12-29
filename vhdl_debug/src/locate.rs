@@ -1,0 +1,506 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this file,
+// You can obtain one at http://mozilla.org/MPL/2.0/.
+//
+// Copyright (c) 2026, chrbirks
+
+//! Finds the line that caused a failing test, and a tested fix.
+//!
+//! 1. Run every test with line coverage; rank lines run by the failing test
+//!    with Ochiai (lines run mostly by failing tests rank high).
+//! 2. For the best lines, try small edits in a copy. An edit that makes the
+//!    failing test pass and keeps the other tests passing is a candidate
+//!    fix and puts its line first. An edit that changes how the test fails
+//!    shows the line can influence the failure.
+
+use crate::case::{Case, Role, Test};
+use crate::coverage::{ochiai, LineHits};
+use crate::mutate::{mutants, Mutant};
+use crate::sim::{Outcome, RunOptions, Workspace};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub workers: usize,
+    /// Number of top-ranked lines to try edits on.
+    pub lines: usize,
+    /// Upper limit of edits tried in total.
+    pub mutants: usize,
+    pub time_budget: Duration,
+    pub work_dir: Option<PathBuf>,
+    pub verbose: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            workers: std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4)),
+            lines: 40,
+            mutants: 3000,
+            time_budget: Duration::from_secs(900),
+            work_dir: None,
+            verbose: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Fix {
+    pub what: String,
+    pub family: String,
+    pub diff: String,
+    /// Passing tests still passing with the fix, and their number.
+    pub kept: usize,
+    pub of: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub file: PathBuf,
+    pub line: u32,
+    pub text: String,
+    pub score: f64,
+    pub ochiai: f64,
+    /// Edits tried on this line, and how many changed the failure.
+    pub tried: usize,
+    pub influenced: usize,
+    pub fixes: Vec<Fix>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub case: String,
+    pub failing_test: String,
+    /// The failure as the simulator reported it.
+    pub failure: String,
+    pub reproduced: bool,
+    pub sure: bool,
+    pub verdict: String,
+    pub candidates: Vec<Candidate>,
+    pub notes: Vec<String>,
+    pub mutants_tried: usize,
+    pub seconds: f64,
+}
+
+/// First error line of a simulator log, without the time stamp noise.
+pub fn failure_signature(log: &str) -> String {
+    let mut sig = String::new();
+    for l in log.lines() {
+        let low = l.to_lowercase();
+        let is_err = low.contains("** error")
+            || low.contains("** failure")
+            || low.contains("** fatal")
+            || low.contains("(assertion error)")
+            || low.contains("(assertion failure)")
+            || low.contains("error -")
+            || low.contains("failure -")
+            || low.contains(" - error ")
+            || (low.contains("error") && low.contains("check"));
+        if is_err {
+            sig = l.trim().to_string();
+            break;
+        }
+    }
+    if sig.is_empty() {
+        sig = log
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+    sig
+}
+
+struct Pool {
+    workers: Mutex<Vec<Workspace>>,
+}
+
+pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
+    let start = Instant::now();
+    let tmp = tempfile::Builder::new().prefix("vhdl-debug-").tempdir()?;
+    let base_dir = opts
+        .work_dir
+        .clone()
+        .unwrap_or_else(|| tmp.path().to_path_buf());
+    let ws = Workspace::create(case, &base_dir.join("base"))?;
+    let failing = case.failing_test().context("case has no failing test")?;
+    let mut notes = Vec::new();
+
+    // 1. Coverage of every test.
+    let cover = RunOptions {
+        cover: true,
+        ..Default::default()
+    };
+    let fail_run = ws.run(failing, &cover)?;
+    let failure = failure_signature(&fail_run.log);
+    if fail_run.passed {
+        notes.push(format!(
+            "The failing test {} passes here: the failure does not reproduce with {:?}.",
+            failing.name, ws.sim
+        ));
+        return Ok(Report {
+            case: case.id.clone(),
+            failing_test: failing.name.clone(),
+            failure,
+            reproduced: false,
+            sure: false,
+            verdict: "not reproduced".into(),
+            candidates: vec![],
+            notes,
+            mutants_tried: 0,
+            seconds: start.elapsed().as_secs_f64(),
+        });
+    }
+    let base_time = fail_run.elapsed;
+    let fail_hits = read_hits(&fail_run, &case.root)?;
+    let mut pass_hits = Vec::new();
+    let mut passing: Vec<&Test> = Vec::new();
+    for t in case.passing_tests() {
+        let r = ws.run(t, &cover)?;
+        if r.passed {
+            pass_hits.push(read_hits(&r, &case.root)?);
+            passing.push(t);
+        } else {
+            notes.push(format!("Test {} was expected to pass but fails.", t.name));
+        }
+    }
+
+    // 2. Rank lines of design files run by the failing test.
+    let design: BTreeSet<PathBuf> = case
+        .files
+        .iter()
+        .filter(|f| f.role == Role::Design)
+        .map(|f| f.path.clone())
+        .collect();
+    let scores = ochiai(std::slice::from_ref(&fail_hits), &pass_hits);
+    let mut ranked: Vec<((PathBuf, u32), f64)> = scores
+        .into_iter()
+        .filter(|((f, _), s)| *s > 0.0 && design.contains(f))
+        .collect();
+    let hits_of = |l: &(PathBuf, u32)| fail_hits.hits.get(l).copied().unwrap_or(0);
+    // Ties: fewer executions first (rarely run code is more often the cause).
+    ranked.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap()
+            .then(hits_of(&a.0).cmp(&hits_of(&b.0)))
+    });
+
+    // 3. Try edits on the best lines.
+    let sources: BTreeMap<PathBuf, Vec<u8>> = design
+        .iter()
+        .map(|p| Ok((p.clone(), std::fs::read(p)?)))
+        .collect::<Result<_>>()?;
+    let mut jobs: Vec<(PathBuf, Mutant)> = Vec::new();
+    for ((file, line), _) in ranked.iter().take(opts.lines) {
+        let lines = [*line].into_iter().collect();
+        for m in mutants(&sources[file], &lines) {
+            jobs.push((file.clone(), m));
+        }
+    }
+    // Spread the budget: interleave lines so every top line gets some edits.
+    jobs = interleave(jobs, &ranked);
+    jobs.truncate(opts.mutants);
+
+    let pool = Pool {
+        workers: Mutex::new(
+            (0..opts.workers)
+                .map(|i| ws.duplicate(&base_dir.join(format!("w{i}"))))
+                .collect::<Result<_>>()?,
+        ),
+    };
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Trial)>> = Mutex::new(Vec::new());
+    let deadline = start + opts.time_budget;
+    let timeout = base_time * 4 + Duration::from_secs(5);
+    std::thread::scope(|s| {
+        for _ in 0..opts.workers {
+            s.spawn(|| {
+                let mut w = pool.workers.lock().unwrap().pop().unwrap();
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= jobs.len() || Instant::now() > deadline {
+                        break;
+                    }
+                    let (file, m) = &jobs[i];
+                    let t = try_mutant(
+                        case,
+                        &mut w,
+                        file,
+                        &sources[file],
+                        m,
+                        failing,
+                        &passing,
+                        &failure,
+                        timeout,
+                    );
+                    if opts.verbose {
+                        eprintln!(
+                            "[{i}/{}] {}:{} {} -> {:?}",
+                            jobs.len(),
+                            case.rel(file).display(),
+                            m.line,
+                            m.what,
+                            t
+                        );
+                    }
+                    results.lock().unwrap().push((i, t));
+                }
+                pool.workers.lock().unwrap().push(w);
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    let tried = results.len();
+
+    // 4. Combine.
+    let mut cands: BTreeMap<(PathBuf, u32), Candidate> = BTreeMap::new();
+    for ((file, line), s) in &ranked {
+        cands.insert(
+            (file.clone(), *line),
+            Candidate {
+                file: case.rel(file).to_path_buf(),
+                line: *line,
+                text: line_text(&sources[file], *line),
+                score: *s,
+                ochiai: *s,
+                tried: 0,
+                influenced: 0,
+                fixes: vec![],
+            },
+        );
+    }
+    for (i, t) in &results {
+        let (file, m) = &jobs[*i];
+        let Some(c) = cands.get_mut(&(file.clone(), m.line)) else {
+            continue;
+        };
+        match t {
+            Trial::NoCompile => continue,
+            Trial::Same => c.tried += 1,
+            Trial::Changed => {
+                c.tried += 1;
+                c.influenced += 1
+            }
+            Trial::Fixed { kept, of } => {
+                c.tried += 1;
+                c.influenced += 1;
+                c.fixes.push(Fix {
+                    what: m.what.clone(),
+                    family: m.family.to_string(),
+                    diff: diff(case.rel(file), &sources[file], &m.apply(&sources[file])),
+                    kept: *kept,
+                    of: *of,
+                });
+            }
+        }
+    }
+    let mut candidates: Vec<Candidate> = cands.into_values().collect();
+    for c in &mut candidates {
+        let full_fix = c.fixes.iter().any(|f| f.kept == f.of);
+        let any_fix = !c.fixes.is_empty();
+        let influence = if c.tried > 0 {
+            c.influenced as f64 / c.tried as f64
+        } else {
+            0.0
+        };
+        c.score = c.ochiai
+            + if full_fix {
+                10.0
+            } else if any_fix {
+                5.0
+            } else {
+                influence
+            };
+        c.fixes
+            .sort_by_key(|f| (f.of - f.kept, family_rank(&f.family)));
+    }
+    candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+
+    let full: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| c.fixes.iter().any(|f| f.kept == f.of))
+        .collect();
+    let sure = full.len() == 1 && !passing.is_empty();
+    let verdict = if full.is_empty() {
+        "cause ranked, no tested fix".to_string()
+    } else if sure {
+        "sure: one line has a fix that passes every test".to_string()
+    } else {
+        format!("{} lines have fixes that pass every test", full.len())
+    };
+    if passing.is_empty() {
+        notes.push(
+            "No passing tests: fixes are checked against the failing test only, so none is 'sure'."
+                .into(),
+        );
+    }
+    Ok(Report {
+        case: case.id.clone(),
+        failing_test: failing.name.clone(),
+        failure,
+        reproduced: true,
+        sure,
+        verdict,
+        candidates,
+        notes,
+        mutants_tried: tried,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
+fn family_rank(f: &str) -> u8 {
+    match f {
+        "operator" | "constant" => 0,
+        "name" | "negation" => 1,
+        "condition" | "guard" => 2,
+        _ => 3,
+    }
+}
+
+fn interleave(
+    jobs: Vec<(PathBuf, Mutant)>,
+    ranked: &[((PathBuf, u32), f64)],
+) -> Vec<(PathBuf, Mutant)> {
+    let mut per_line: BTreeMap<(PathBuf, u32), Vec<(PathBuf, Mutant)>> = BTreeMap::new();
+    for j in jobs {
+        per_line.entry((j.0.clone(), j.1.line)).or_default().push(j);
+    }
+    for v in per_line.values_mut() {
+        v.sort_by_key(|(_, m)| family_rank(m.family));
+        v.reverse();
+    }
+    let order: Vec<(PathBuf, u32)> = ranked.iter().map(|(l, _)| l.clone()).collect();
+    let mut out = Vec::new();
+    loop {
+        let mut any = false;
+        for l in &order {
+            if let Some(v) = per_line.get_mut(l) {
+                // Two per line per round keeps the best lines ahead.
+                for _ in 0..2 {
+                    if let Some(j) = v.pop() {
+                        out.push(j);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+enum Trial {
+    NoCompile,
+    Same,
+    Changed,
+    Fixed { kept: usize, of: usize },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_mutant(
+    case: &Case,
+    w: &mut Workspace,
+    file: &Path,
+    src: &[u8],
+    m: &Mutant,
+    failing: &Test,
+    passing: &[&Test],
+    failure: &str,
+    timeout: Duration,
+) -> Trial {
+    let Some(sf) = case.files.iter().find(|f| f.path == file) else {
+        return Trial::NoCompile;
+    };
+    let dir = w.dir.join("mut");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(file.file_name().unwrap());
+    if std::fs::write(&path, m.apply(src)).is_err() || w.analyse(sf, &path).is_err() {
+        let _ = w.analyse(sf, file);
+        return Trial::NoCompile;
+    }
+    let opts = RunOptions {
+        timeout: Some(timeout),
+        ..Default::default()
+    };
+    let res = (|| -> Result<Trial> {
+        let r = w.run(failing, &opts)?;
+        if !r.passed {
+            let sig = failure_signature(&r.log);
+            return Ok(if sig == failure && !r.timed_out {
+                Trial::Same
+            } else {
+                Trial::Changed
+            });
+        }
+        let mut kept = 0;
+        for t in passing {
+            if w.run(t, &opts)?.passed {
+                kept += 1;
+            }
+        }
+        Ok(Trial::Fixed {
+            kept,
+            of: passing.len(),
+        })
+    })();
+    let _ = w.analyse(sf, file);
+    res.unwrap_or(Trial::NoCompile)
+}
+
+fn read_hits(o: &Outcome, base: &Path) -> Result<LineHits> {
+    match &o.coverage {
+        Some(x) => LineHits::parse(x, base),
+        None => Ok(LineHits::default()),
+    }
+}
+
+pub fn line_text(src: &[u8], line: u32) -> String {
+    String::from_utf8_lossy(src)
+        .lines()
+        .nth(line as usize - 1)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Minimal unified diff of a single-region change.
+pub fn diff(name: &Path, a: &[u8], b: &[u8]) -> String {
+    let a = String::from_utf8_lossy(a);
+    let b = String::from_utf8_lossy(b);
+    let la: Vec<&str> = a.lines().collect();
+    let lb: Vec<&str> = b.lines().collect();
+    let pre = la.iter().zip(&lb).take_while(|(x, y)| x == y).count();
+    let post = la
+        .iter()
+        .rev()
+        .zip(lb.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+        .min(la.len() - pre)
+        .min(lb.len() - pre);
+    let mut out = format!(
+        "--- a/{0}\n+++ b/{0}\n@@ -{1},{2} +{1},{3} @@\n",
+        name.display(),
+        pre + 1,
+        la.len() - pre - post,
+        lb.len() - pre - post
+    );
+    for l in &la[pre..la.len() - post] {
+        out.push_str(&format!("-{l}\n"));
+    }
+    for l in &lb[pre..lb.len() - post] {
+        out.push_str(&format!("+{l}\n"));
+    }
+    out
+}

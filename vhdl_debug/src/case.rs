@@ -156,10 +156,6 @@ impl Case {
         self.tests.iter().filter(|t| t.expect == Expect::Pass)
     }
 
-    pub fn design_files(&self) -> impl Iterator<Item = &SourceFile> {
-        self.files.iter().filter(|f| f.role == Role::Design)
-    }
-
     /// Path as written in the manifest, for reports.
     pub fn rel<'a>(&self, path: &'a Path) -> &'a Path {
         path.strip_prefix(&self.root).unwrap_or(path)

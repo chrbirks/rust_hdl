@@ -1804,13 +1804,11 @@ dependencies = [
  "anyhow",
  "clap",
  "pretty_assertions",
- "rayon",
  "regex",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
- "vhdl_lang",
  "vhdl_syntax",
 ]
 
