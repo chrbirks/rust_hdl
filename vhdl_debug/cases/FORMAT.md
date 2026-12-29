@@ -76,7 +76,10 @@ A VUnit test passes when `vunit_results` in the output path contains
 
 ### Recording format
 
-CSV, one row per rising edge of `clock`, header = port names. Values are
+CSV, one row per rising edge of `clock`, header = port names, no clock
+column. Row t holds the inputs as sampled just before edge t (what the
+registers see at that edge); rows start at the first recorded edge, so
+without a reset inside the recording the state at row 0 is unknown. Values are
 binary strings MSB first, `X` for an unknown bit. A held-back probe file has
 the same shape with internal signal names (`u_core.r.cnt`, `g(3).u.s` for a
 generate iteration, `mem(2).x` for an array element); enumeration values may

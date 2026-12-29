@@ -75,8 +75,13 @@ def main():
             for name in suite.test_names:
                 if any(fnmatch.fnmatchcase(name, w) for w in want):
                     selected.append((name, confs[name], suite.file_name))
-        if not any(n == a.fail for n, _, _ in selected):
-            sys.exit(f"failing test {a.fail} not found")
+        # A pattern is fine if it names exactly one test.
+        fails = [n for n, _, _ in selected if fnmatch.fnmatchcase(n, a.fail)]
+        if len(fails) != 1:
+            # VUnit swallows SystemExit here, so report and leave directly.
+            print(f"--fail {a.fail} matches {len(fails)} tests, need exactly one", file=sys.stderr)
+            os._exit(2)
+        a.fail = fails[0]
         tb_files = sorted({f for _, _, f in selected})
         srcs = [s for f in tb_files for s in self.get_source_files(f)]
         order = self.get_implementation_subset(srcs)

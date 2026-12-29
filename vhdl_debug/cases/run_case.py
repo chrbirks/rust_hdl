@@ -121,7 +121,10 @@ def main():
             passed, log = run_test(sim, std, files, t, tmp / "work", case_dir)
             print(f"{'PASS' if passed else 'FAIL'} {t['name']} (expect {t.get('expect', 'pass')})")
             if a.verbose or not passed:
-                sys.stdout.write("".join("    " + l + "\n" for l in log.splitlines()[-40:]))
+                lines = log.splitlines()
+                if len(lines) > 60:
+                    lines = lines[:20] + [f"... {len(lines) - 60} lines ..."] + lines[-40:]
+                sys.stdout.write("".join("    " + l + "\n" for l in lines))
             bad += (not passed) != (t.get("expect", "pass") == "fail")
         return 1 if bad else 0
 
