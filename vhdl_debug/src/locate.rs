@@ -209,6 +209,14 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         .into_iter()
         .filter(|((f, _), s)| *s > 0.0 && design.contains(f))
         .collect();
+    // NVC leaves package subprograms out of coverage: rank such files from the
+    // failure's stack trace instead.
+    let covered: BTreeSet<&PathBuf> = fail_hits.hits.keys().map(|(f, _)| f).collect();
+    for (l, s) in uncovered_lines(&design, &covered, &fail_run.log)? {
+        if !ranked.iter().any(|(r, _)| *r == l) {
+            ranked.push((l, s));
+        }
+    }
     let hits_of = |l: &(PathBuf, u32)| fail_hits.hits.get(l).copied().unwrap_or(0);
     // Ties: fewer executions first (rarely run code is more often the cause).
     // Data-flow distance from the wrong signal breaks ties and nudges the score.
@@ -517,6 +525,68 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         mutants_tried: tried,
         seconds: start.elapsed().as_secs_f64(),
     })
+}
+
+/// `file:line` places in a simulator log, in order, deduplicated.
+fn log_places(log: &str, files: &BTreeSet<PathBuf>) -> Vec<(PathBuf, u32)> {
+    let re = regex::Regex::new(r"([^\s:>]+\.vhdl?):(\d+)").unwrap();
+    let mut out = Vec::new();
+    for c in re.captures_iter(log) {
+        let name = Path::new(&c[1]);
+        let Some(f) = files
+            .iter()
+            .find(|f| f.ends_with(name) || name.ends_with(f))
+        else {
+            continue;
+        };
+        let l = (f.clone(), c[2].parse().unwrap_or(0));
+        if l.1 > 0 && !out.contains(&l) {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// Scores for statement lines of design files without coverage: stack trace
+/// lines first, then lines near them, then the rest of those files.
+fn uncovered_lines(
+    design: &BTreeSet<PathBuf>,
+    covered: &BTreeSet<&PathBuf>,
+    log: &str,
+) -> Result<Vec<((PathBuf, u32), f64)>> {
+    let files: BTreeSet<PathBuf> = design
+        .iter()
+        .filter(|f| !covered.contains(f))
+        .cloned()
+        .collect();
+    let places = log_places(log, &files);
+    let mut out = Vec::new();
+    for f in &files {
+        let src = std::fs::read(f)?;
+        let mut lines: Vec<u32> = crate::tokens::tokenize(&src)
+            .iter()
+            .filter(|t| !matches!(t.text.as_str(), "end" | "begin" | "else" | ";" | ")"))
+            .map(|t| t.line)
+            .collect();
+        lines.dedup();
+        for l in lines {
+            let mut s: f64 = 0.02;
+            for (i, (pf, pl)) in places.iter().enumerate() {
+                if pf != f {
+                    continue;
+                }
+                let d = pl.abs_diff(l) as f64;
+                let w = 0.9 / (1.0 + i as f64);
+                s = s.max(if d == 0.0 {
+                    w
+                } else {
+                    w * 0.6 / (1.0 + d / 4.0)
+                });
+            }
+            out.push(((f.clone(), l), s));
+        }
+    }
+    Ok(out)
 }
 
 fn other(s: Simulator) -> Simulator {
