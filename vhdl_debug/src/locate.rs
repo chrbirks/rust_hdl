@@ -40,6 +40,10 @@ pub struct Options {
     /// Ask Claude for suspects and patches (patches are tested like edits).
     pub llm: bool,
     pub llm_model: Option<String>,
+    /// Run the Claude step as an agent with tools in a copy of the case.
+    pub llm_agent: bool,
+    /// Directories hidden from the agent.
+    pub hide: Vec<PathBuf>,
 }
 
 impl Default for Options {
@@ -53,6 +57,8 @@ impl Default for Options {
             verbose: false,
             llm: false,
             llm_model: None,
+            llm_agent: false,
+            hide: vec![],
         }
     }
 }
@@ -378,7 +384,15 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
                     p.push_str(&feedback);
                     p.push_str("Propose different patches, using what these results show.\n");
                 }
-                llm::ask(&p, opts.llm_model.as_deref())
+                if opts.llm_agent && round == 0 {
+                    let dir = base_dir.join("agent");
+                    crate::score::copy_tree(&case.root, &dir.join("case"))?;
+                    let exe = std::env::current_exe()?;
+                    let p = llm::agent_preamble(&exe) + &p;
+                    llm::ask_agent(&p, opts.llm_model.as_deref(), &dir, &opts.hide, 900)
+                } else {
+                    llm::ask(&p, opts.llm_model.as_deref())
+                }
             });
             let mut full = false;
             match asked {

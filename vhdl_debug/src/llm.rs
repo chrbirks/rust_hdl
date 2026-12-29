@@ -4,8 +4,9 @@
 //
 // Copyright (c) 2026, chrbirks
 
-//! Optional: asks Claude (through the `claude` CLI, without tools) for suspect
-//! lines and patches. Patches count only after they pass in simulation.
+//! Optional: asks Claude (through the `claude` CLI) for suspect lines and
+//! patches, either in one prompt without tools or as an agent working in a
+//! copy of the case. Patches count only after they pass in simulation.
 
 use crate::case::{Case, Role};
 use crate::mutate::{Edit, Mutant};
@@ -157,6 +158,79 @@ pub fn ask(prompt: &str, model: Option<&str>) -> Result<Answer> {
         cmd.args(["--model", m]);
     }
     cmd.current_dir(std::env::temp_dir());
+    run(cmd, prompt)
+}
+
+/// How the agent is told to work; it runs in a directory holding `./case`.
+pub fn agent_preamble(exe: &Path) -> String {
+    format!(
+        "The case is in ./case: case.toml lists the files in compile order with library and \
+         role, and the tests; exactly one test has expect = \"fail\". `{exe} run case` \
+         compiles and runs every test (add `--test NAME` for one; VHDL_DEBUG_LOG=1 prints \
+         logs). Work only inside this directory: copy ./case to try edits and run the copy. \
+         Do not look anything up online or fetch other versions of the project. Before you \
+         answer, test your best patch: apply it to a copy and run every test; if the failing \
+         test still fails or another test breaks, look further and try again. A patch that \
+         only works around the symptom downstream is worse than one at the cause. You have a \
+         limited number of turns: end with your answer in time.\n\n",
+        exe = exe.display()
+    )
+}
+
+/// Runs Claude as an agent in `dir` with file tools and a shell. `hide`
+/// lists directories replaced by empty ones for the agent (answers).
+pub fn ask_agent(
+    prompt: &str,
+    model: Option<&str>,
+    dir: &Path,
+    hide: &[PathBuf],
+    timeout_s: u64,
+) -> Result<Answer> {
+    let mut claude: Vec<String> = [
+        "timeout",
+        &timeout_s.to_string(),
+        "claude",
+        "-p",
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--max-turns",
+        "60",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "Bash Read Edit Write Grep Glob",
+        "--disallowedTools",
+        "WebFetch WebSearch",
+        "--json-schema",
+        SCHEMA,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if let Some(m) = model {
+        claude.extend(["--model".into(), m.into()]);
+    }
+    let mut cmd = if hide.is_empty() {
+        let mut c = Command::new(&claude[0]);
+        c.args(&claude[1..]);
+        c
+    } else {
+        let mounts: String = hide
+            .iter()
+            .filter(|h| h.is_dir())
+            .map(|h| format!("mount -t tmpfs none '{}' && ", h.display()))
+            .collect();
+        let mut c = Command::new("unshare");
+        c.args(["-m", "sh", "-c", &format!("{mounts}exec \"$@\""), "sh"])
+            .args(&claude);
+        c
+    };
+    cmd.current_dir(dir);
+    run(cmd, prompt)
+}
+
+fn run(mut cmd: Command, prompt: &str) -> Result<Answer> {
     let out = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -172,6 +246,16 @@ pub fn ask(prompt: &str, model: Option<&str>) -> Result<Answer> {
         bail!("claude failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    if std::env::var_os("VHDL_DEBUG_LOG").is_some() {
+        let g = |k: &str| v.get(k).cloned().unwrap_or_default();
+        eprintln!(
+            "[claude] {} turns {} ms {} denials {}",
+            g("subtype"),
+            g("num_turns"),
+            g("duration_ms"),
+            g("permission_denials")
+        );
+    }
     let res = v
         .get("structured_output")
         .cloned()

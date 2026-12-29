@@ -58,9 +58,8 @@ enum Command {
         top: usize,
         #[arg(short, long)]
         verbose: bool,
-        /// Ask Claude for suspects and patches; patches are tested like edits.
-        #[arg(long)]
-        llm: bool,
+        #[command(flatten)]
+        claude: ClaudeArgs,
     },
     /// Scores the debugger on cases with held-back answers; one row per case.
     ///
@@ -99,9 +98,8 @@ enum Command {
         /// Write rows as JSON here.
         #[arg(long)]
         json: Option<PathBuf>,
-        /// Use the Claude step (see `locate --llm`).
-        #[arg(long)]
-        llm: bool,
+        #[command(flatten)]
+        claude: ClaudeArgs,
     },
     /// Ranks the lines driving the wrong signal, nearest first.
     Drivers {
@@ -134,6 +132,27 @@ enum Command {
         #[arg(long)]
         work: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args, Debug, Clone)]
+struct ClaudeArgs {
+    /// Ask Claude for suspects and patches; patches are tested like edits.
+    #[arg(long)]
+    llm: bool,
+    /// Let Claude work as an agent with tools in a copy of the case (implies --llm).
+    #[arg(long)]
+    llm_agent: bool,
+    /// Directory the agent must not see (repeatable), e.g. the answers.
+    #[arg(long)]
+    hide: Vec<PathBuf>,
+}
+
+impl ClaudeArgs {
+    fn apply(self, o: &mut locate::Options) {
+        o.llm = self.llm || self.llm_agent;
+        o.llm_agent = self.llm_agent;
+        o.hide = self.hide;
+    }
 }
 
 fn main() -> Result<()> {
@@ -178,16 +197,16 @@ fn main() -> Result<()> {
             budget,
             top,
             verbose,
-            llm,
+            claude,
         } => {
             let case = case::Case::load(&case)?;
             let mut opts = locate::Options {
                 lines,
                 time_budget: std::time::Duration::from_secs(budget),
                 verbose,
-                llm,
                 ..Default::default()
             };
+            claude.apply(&mut opts);
             if let Some(w) = workers {
                 opts.workers = w;
             }
@@ -232,7 +251,7 @@ fn main() -> Result<()> {
             workers,
             budget,
             json,
-            llm,
+            claude,
         } => {
             let ok = run_score(
                 cases,
@@ -246,7 +265,7 @@ fn main() -> Result<()> {
                 workers,
                 budget,
                 json,
-                llm,
+                claude,
             )?;
             std::process::exit(i32::from(!ok));
         }
@@ -266,7 +285,7 @@ fn run_score(
     workers: usize,
     budget: u64,
     json: Option<PathBuf>,
-    llm: bool,
+    claude: ClaudeArgs,
 ) -> Result<bool> {
     std::fs::create_dir_all(&reports)?;
     let baselines: Vec<(String, PathBuf)> = baseline
@@ -284,11 +303,14 @@ fn run_score(
         baselines: baselines.clone(),
         fresh,
         only,
-        opts: locate::Options {
-            workers,
-            time_budget: std::time::Duration::from_secs(budget),
-            llm,
-            ..Default::default()
+        opts: {
+            let mut o = locate::Options {
+                workers,
+                time_budget: std::time::Duration::from_secs(budget),
+                ..Default::default()
+            };
+            claude.apply(&mut o);
+            o
         },
     };
     let ids = score::case_ids(&args)?;
