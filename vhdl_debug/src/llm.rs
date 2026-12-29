@@ -208,12 +208,16 @@ pub fn to_mutant(src: &str, p: &Patch) -> Option<Mutant> {
     let mut suf = (0..max_suf)
         .take_while(|i| a[a.len() - 1 - i] == b[b.len() - 1 - i])
         .count();
-    suf = a[a.len() - suf..]
-        .iter()
-        .position(|c| *c == b'\n')
-        .map_or(0, |i| suf - i);
+    // Keep only a suffix that starts a line.
+    while suf > 0 && suf < a.len() && a[a.len() - suf - 1] != b'\n' {
+        suf -= 1;
+    }
     let start = at + pre;
-    let line = 1 + src[..start].matches('\n').count() as u32;
+    let mut line = 1 + src[..start].matches('\n').count() as u32;
+    // A pure insertion is about the line above it.
+    if a.len() - suf == pre && line > 1 {
+        line -= 1;
+    }
     Some(Mutant {
         line,
         edits: vec![Edit {
@@ -261,5 +265,18 @@ mod tests {
         let m = to_mutant(src, &p).unwrap();
         assert_eq!(m.line, 2);
         assert_eq!(m.apply(src.as_bytes()), b"a;\nB;\nc;\nd;\n");
+    }
+
+    #[test]
+    fn insertion_credits_line_above() {
+        let src = "a;\nb;\nc;\n";
+        let p = Patch {
+            file: "x.vhd".into(),
+            old: "b;\nc;\n".into(),
+            new: "b;\nx;\nc;\n".into(),
+        };
+        let m = to_mutant(src, &p).unwrap();
+        assert_eq!(m.line, 2);
+        assert_eq!(m.apply(src.as_bytes()), b"a;\nb;\nx;\nc;\n");
     }
 }

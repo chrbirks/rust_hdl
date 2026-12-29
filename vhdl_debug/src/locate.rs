@@ -505,8 +505,19 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
             .iter()
             .any(|f| f.kept == f.of && changed_lines(&f.diff) <= 3)
     };
-    let sure =
-        full.len() == 1 && full.iter().all(small) && !passing.is_empty() && other_sim != Some(true);
+    // A different line whose edit nearly fixes it too makes the answer unsure.
+    let rival = |c: &Candidate| {
+        c.fixes
+            .iter()
+            .any(|f| f.of > 0 && f.kept * 20 >= f.of * 19 && f.kept < f.of)
+    };
+    let sure = full.len() == 1
+        && full.iter().all(small)
+        && !candidates
+            .iter()
+            .any(|c| !std::ptr::eq(c, full[0]) && rival(c))
+        && !passing.is_empty()
+        && other_sim != Some(true);
     let verdict = if full.is_empty() {
         "cause ranked, no tested fix".to_string()
     } else if sure {
