@@ -514,10 +514,11 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         .filter(|c| c.fixes.iter().any(|f| f.kept == f.of))
         .collect();
     // Sure needs a small fix: a rewrite that passes is a workaround as often as not.
+    // An added statement could often go elsewhere, so it must change a line too.
     let small = |c: &&Candidate| {
         c.fixes
             .iter()
-            .any(|f| f.kept == f.of && changed_lines(&f.diff) <= 3)
+            .any(|f| f.kept == f.of && changed_lines(&f.diff) <= 3 && removed_lines(&f.diff) > 0)
     };
     // A different line whose edit nearly fixes it too makes the answer unsure.
     let rival = |c: &Candidate| {
@@ -783,14 +784,19 @@ fn read_hits(o: &Outcome, base: &Path) -> Result<LineHits> {
     }
 }
 
+fn diff_count(diff: &str, c: char, skip: &str) -> usize {
+    diff.lines()
+        .filter(|l| l.starts_with(c) && !l.starts_with(skip))
+        .count()
+}
+
 /// Lines a unified diff changes: the larger of removed and added.
 fn changed_lines(diff: &str) -> usize {
-    let n = |c: char, skip: &str| {
-        diff.lines()
-            .filter(|l| l.starts_with(c) && !l.starts_with(skip))
-            .count()
-    };
-    n('-', "---").max(n('+', "+++"))
+    diff_count(diff, '-', "---").max(diff_count(diff, '+', "+++"))
+}
+
+fn removed_lines(diff: &str) -> usize {
+    diff_count(diff, '-', "---")
 }
 
 pub fn line_text(src: &[u8], line: u32) -> String {
