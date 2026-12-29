@@ -1798,6 +1798,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vhdl_debug"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pretty_assertions",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "vhdl_lang",
+ "vhdl_syntax",
+]
+
+[[package]]
 name = "vhdl_lang"
 version = "0.89.0+chrbirks.5"
 dependencies = [
