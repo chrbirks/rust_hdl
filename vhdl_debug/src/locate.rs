@@ -13,7 +13,7 @@
 //!    fix and puts its line first. An edit that changes how the test fails
 //!    shows the line can influence the failure.
 
-use crate::case::{Case, Role, Test};
+use crate::case::{Case, Role, Simulator, Test};
 use crate::coverage::{ochiai, LineHits};
 use crate::mutate::{mutants, secondary_unit, Mutant};
 use crate::sim::{Outcome, RunOptions, Workspace};
@@ -161,6 +161,20 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
             mutants_tried: 0,
             seconds: start.elapsed().as_secs_f64(),
         });
+    }
+    let other_sim = cross_check(case, failing, &base_dir.join("other"));
+    match &other_sim {
+        Some(true) => notes.push(format!(
+            "The failing test passes in {:?}: the simulators disagree. The cause may be the \
+             simulator, its setup, or code whose meaning differs between them (uninitialised \
+             values, races between processes), so nothing is called sure.",
+            other(case.simulator)
+        )),
+        Some(false) => {}
+        None => notes.push(format!(
+            "Could not cross-check in {:?} (it does not compile or run this case there).",
+            other(case.simulator)
+        )),
     }
     let base_time = fail_run.elapsed;
     let fail_hits = read_hits(&fail_run, &case.root)?;
@@ -333,7 +347,7 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         .iter()
         .filter(|c| c.fixes.iter().any(|f| f.kept == f.of))
         .collect();
-    let sure = full.len() == 1 && !passing.is_empty();
+    let sure = full.len() == 1 && !passing.is_empty() && other_sim != Some(true);
     let verdict = if full.is_empty() {
         "cause ranked, no tested fix".to_string()
     } else if sure {
@@ -359,6 +373,26 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         mutants_tried: tried,
         seconds: start.elapsed().as_secs_f64(),
     })
+}
+
+fn other(s: Simulator) -> Simulator {
+    match s {
+        Simulator::Nvc => Simulator::Ghdl,
+        Simulator::Ghdl => Simulator::Nvc,
+    }
+}
+
+/// Runs the failing test in the other simulator: `Some(true)` if it passes there.
+fn cross_check(case: &Case, failing: &Test, dir: &Path) -> Option<bool> {
+    let mut c = case.clone();
+    c.simulator = other(case.simulator);
+    let ws = Workspace::create(&c, dir).ok()?;
+    let r = ws.run(failing, &RunOptions::default()).ok()?;
+    // A crash or a missing feature is not a disagreement.
+    if !r.passed && failure_signature(&r.log).to_lowercase().contains("fatal") {
+        return None;
+    }
+    Some(r.passed)
 }
 
 fn family_rank(f: &str) -> u8 {
