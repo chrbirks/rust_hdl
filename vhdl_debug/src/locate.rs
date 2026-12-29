@@ -42,6 +42,8 @@ pub struct Options {
     pub llm_model: Option<String>,
     /// Run the Claude step as an agent with tools in a copy of the case.
     pub llm_agent: bool,
+    /// Independent Claude answers to merge.
+    pub llm_runs: usize,
     /// Directories hidden from the agent.
     pub hide: Vec<PathBuf>,
 }
@@ -58,6 +60,7 @@ impl Default for Options {
             llm: false,
             llm_model: None,
             llm_agent: false,
+            llm_runs: 1,
             hide: vec![],
         }
     }
@@ -384,15 +387,31 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
                     p.push_str(&feedback);
                     p.push_str("Propose different patches, using what these results show.\n");
                 }
-                if opts.llm_agent && round == 0 {
-                    let dir = base_dir.join("agent");
-                    crate::score::copy_tree(&case.root, &dir.join("case"))?;
-                    let exe = std::env::current_exe()?;
-                    let p = llm::agent_preamble(&exe) + &p;
-                    llm::ask_agent(&p, opts.llm_model.as_deref(), &dir, &opts.hide, 900)
-                } else {
-                    llm::ask(&p, opts.llm_model.as_deref())
+                let one = |k: usize| -> Result<llm::Answer> {
+                    if opts.llm_agent && round == 0 {
+                        let dir = base_dir.join(format!("agent{k}"));
+                        crate::score::copy_tree(&case.root, &dir.join("case"))?;
+                        let exe = std::env::current_exe()?;
+                        let p = llm::agent_preamble(&exe) + &p;
+                        llm::ask_agent(&p, opts.llm_model.as_deref(), &dir, &opts.hide, 900)
+                    } else {
+                        llm::ask(&p, opts.llm_model.as_deref())
+                    }
+                };
+                // Several independent answers, merged by vote, are steadier than one.
+                let n = if round == 0 { opts.llm_runs.max(1) } else { 1 };
+                let answers: Vec<Result<llm::Answer>> = std::thread::scope(|s| {
+                    let hs: Vec<_> = (0..n).map(|k| s.spawn(move || one(k))).collect();
+                    hs.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let ok: Vec<llm::Answer> = answers
+                    .iter()
+                    .filter_map(|a| a.as_ref().ok().cloned())
+                    .collect();
+                if ok.is_empty() {
+                    return answers.into_iter().next().unwrap();
                 }
+                Ok(llm::merge(ok))
             });
             let mut full = false;
             match asked {

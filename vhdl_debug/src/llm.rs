@@ -35,6 +35,34 @@ pub struct Answer {
     pub patches: Vec<Patch>,
 }
 
+/// Merges answers: suspects by summed rank votes, every distinct patch kept.
+pub fn merge(answers: Vec<Answer>) -> Answer {
+    let mut votes: Vec<(Suspect, f64)> = Vec::new();
+    let mut patches: Vec<Patch> = Vec::new();
+    for a in answers {
+        for (i, s) in a.suspects.into_iter().enumerate() {
+            let w = 1.0 / (1.0 + i as f64);
+            match votes
+                .iter_mut()
+                .find(|(v, _)| v.line == s.line && v.file == s.file)
+            {
+                Some((_, t)) => *t += w,
+                None => votes.push((s, w)),
+            }
+        }
+        for p in a.patches {
+            if !patches.iter().any(|q| q.old == p.old && q.new == p.new) {
+                patches.push(p);
+            }
+        }
+    }
+    votes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    Answer {
+        suspects: votes.into_iter().map(|(s, _)| s).collect(),
+        patches,
+    }
+}
+
 /// What the deterministic stages found, given to the model as evidence.
 pub struct Evidence<'a> {
     pub failure_log: &'a str,
@@ -370,6 +398,21 @@ mod tests {
         let m = to_mutant(src, &p).unwrap();
         assert_eq!(m.line, 2);
         assert_eq!(m.apply(src.as_bytes()), b"a;\nB;\nc;\nd;\n");
+    }
+
+    #[test]
+    fn merge_votes() {
+        let s = |l| Suspect {
+            file: "a.vhd".into(),
+            line: l,
+        };
+        let a = |v: Vec<u32>| Answer {
+            suspects: v.into_iter().map(s).collect(),
+            patches: vec![],
+        };
+        let m = merge(vec![a(vec![1, 2]), a(vec![2, 3]), a(vec![2, 1])]);
+        let lines: Vec<u32> = m.suspects.iter().map(|s| s.line).collect();
+        assert_eq!(lines, vec![2, 1, 3]);
     }
 
     #[test]

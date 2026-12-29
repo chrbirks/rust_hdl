@@ -145,6 +145,9 @@ struct ClaudeArgs {
     /// Directory the agent must not see (repeatable), e.g. the answers.
     #[arg(long)]
     hide: Vec<PathBuf>,
+    /// Independent Claude answers to merge by vote.
+    #[arg(long, default_value_t = 1)]
+    llm_runs: usize,
 }
 
 impl ClaudeArgs {
@@ -152,6 +155,7 @@ impl ClaudeArgs {
         o.llm = self.llm || self.llm_agent;
         o.llm_agent = self.llm_agent;
         o.hide = self.hide;
+        o.llm_runs = self.llm_runs;
     }
 }
 
