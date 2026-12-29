@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 pub struct Cause {
     pub file: PathBuf,
     pub lines: Vec<u32>,
+    /// Written after `[[cause]]` in TOML, a top-level key lands here.
+    #[serde(default)]
+    pub hidden_tests: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,7 +179,11 @@ pub fn score_case(args: &ScoreArgs, id: &str) -> Row {
         if ans.kind == "trap" {
             row.trap_ok = Some(!report.sure);
         } else {
-            let hidden = ans.hidden_tests.as_ref().map(|h| {
+            let hidden = ans
+                .hidden_tests
+                .as_ref()
+                .or_else(|| ans.causes.iter().find_map(|c| c.hidden_tests.as_ref()));
+            let hidden = hidden.map(|h| {
                 let root = args
                     .hidden_root
                     .clone()
