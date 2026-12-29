@@ -120,7 +120,7 @@ impl Workspace {
                 let mut c = Command::new("ghdl");
                 c.arg("-a")
                     .arg(self.ghdl_std())
-                    .arg("-frelaxed")
+                    .args(["-frelaxed", "-fsynopsys"])
                     .arg(format!("--work={}", file.library))
                     .arg(format!("--workdir={}", lib.display()))
                     .args(self.ghdl_paths())
@@ -188,7 +188,7 @@ impl Workspace {
                 let mut c = Command::new("ghdl");
                 c.arg("--elab-run")
                     .arg(self.ghdl_std())
-                    .arg("-frelaxed")
+                    .args(["-frelaxed", "-fsynopsys"])
                     .arg(format!("--work={}", test.library))
                     .arg(format!("--workdir={}", lib.display()))
                     .args(self.ghdl_paths())

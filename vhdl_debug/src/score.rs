@@ -18,9 +18,18 @@ use std::path::{Path, PathBuf};
 pub struct Cause {
     pub file: PathBuf,
     pub lines: Vec<u32>,
+    /// Other places of the same cause (a fix spanning files).
+    #[serde(default)]
+    pub also: Vec<Place>,
     /// Written after `[[cause]]` in TOML, a top-level key lands here.
     #[serde(default)]
     pub hidden_tests: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Place {
+    pub file: PathBuf,
+    pub lines: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,9 +82,12 @@ fn rank_of<'a>(lines: impl Iterator<Item = (&'a Path, u32)>, causes: &[Cause]) -
     lines
         .enumerate()
         .find(|(_, (f, l))| {
-            causes
-                .iter()
-                .any(|c| same_file(f, &c.file) && c.lines.contains(l))
+            causes.iter().any(|c| {
+                (same_file(f, &c.file) && c.lines.contains(l))
+                    || c.also
+                        .iter()
+                        .any(|p| same_file(f, &p.file) && p.lines.contains(l))
+            })
         })
         .map(|(i, _)| i + 1)
 }

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 mod case;
 mod coverage;
+mod llm;
 mod locate;
 mod mutate;
 mod score;
@@ -55,6 +56,9 @@ enum Command {
         top: usize,
         #[arg(short, long)]
         verbose: bool,
+        /// Ask Claude for suspects and patches; patches are tested like edits.
+        #[arg(long)]
+        llm: bool,
     },
     /// Scores the debugger on cases with held-back answers; one row per case.
     ///
@@ -93,6 +97,9 @@ enum Command {
         /// Write rows as JSON here.
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Use the Claude step (see `locate --llm`).
+        #[arg(long)]
+        llm: bool,
     },
 }
 
@@ -138,12 +145,14 @@ fn main() -> Result<()> {
             budget,
             top,
             verbose,
+            llm,
         } => {
             let case = case::Case::load(&case)?;
             let mut opts = locate::Options {
                 lines,
                 time_budget: std::time::Duration::from_secs(budget),
                 verbose,
+                llm,
                 ..Default::default()
             };
             if let Some(w) = workers {
@@ -169,6 +178,7 @@ fn main() -> Result<()> {
             workers,
             budget,
             json,
+            llm,
         } => {
             let ok = run_score(
                 cases,
@@ -182,6 +192,7 @@ fn main() -> Result<()> {
                 workers,
                 budget,
                 json,
+                llm,
             )?;
             std::process::exit(i32::from(!ok));
         }
@@ -201,6 +212,7 @@ fn run_score(
     workers: usize,
     budget: u64,
     json: Option<PathBuf>,
+    llm: bool,
 ) -> Result<bool> {
     std::fs::create_dir_all(&reports)?;
     let baselines: Vec<(String, PathBuf)> = baseline
@@ -221,6 +233,7 @@ fn run_score(
         opts: locate::Options {
             workers,
             time_budget: std::time::Duration::from_secs(budget),
+            llm,
             ..Default::default()
         },
     };

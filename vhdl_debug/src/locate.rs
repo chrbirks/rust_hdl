@@ -15,6 +15,7 @@
 
 use crate::case::{Case, Role, Simulator, Test};
 use crate::coverage::{ochiai, LineHits};
+use crate::llm;
 use crate::mutate::{mutants, secondary_unit, Mutant};
 use crate::sim::{Outcome, RunOptions, Workspace};
 use anyhow::{Context, Result};
@@ -35,6 +36,9 @@ pub struct Options {
     pub time_budget: Duration,
     pub work_dir: Option<PathBuf>,
     pub verbose: bool,
+    /// Ask Claude for suspects and patches (patches are tested like edits).
+    pub llm: bool,
+    pub llm_model: Option<String>,
 }
 
 impl Default for Options {
@@ -46,6 +50,8 @@ impl Default for Options {
             time_budget: Duration::from_secs(900),
             work_dir: None,
             verbose: false,
+            llm: false,
+            llm_model: None,
         }
     }
 }
@@ -321,6 +327,91 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
             }
         }
     }
+    let mut llm_rank: BTreeMap<(PathBuf, u32), usize> = BTreeMap::new();
+    if opts.llm {
+        let mut by_score: Vec<&Candidate> = cands.values().collect();
+        by_score.sort_by(|a, b| {
+            let fa = !a.fixes.is_empty() as u8;
+            let fb = !b.fixes.is_empty() as u8;
+            fb.cmp(&fa).then(b.ochiai.partial_cmp(&a.ochiai).unwrap())
+        });
+        let ev = llm::Evidence {
+            failure_log: &fail_run.log,
+            lines: by_score
+                .iter()
+                .map(|c| {
+                    (
+                        case.root.join(&c.file),
+                        c.line,
+                        c.ochiai,
+                        c.tried,
+                        c.influenced,
+                        c.fixes
+                            .first()
+                            .map(|f| format!("{} (keeps {}/{})", f.what, f.kept, f.of)),
+                    )
+                })
+                .collect(),
+            notes: &notes,
+        };
+        match llm::prompt(case, &ev).and_then(|p| llm::ask(&p, opts.llm_model.as_deref())) {
+            Err(e) => notes.push(format!("Claude step failed: {e:#}")),
+            Ok(ans) => {
+                for (i, s) in ans.suspects.iter().enumerate() {
+                    if let Some(f) = llm::resolve(case, &s.file) {
+                        llm_rank.entry((f, s.line)).or_insert(i);
+                    }
+                }
+                let mut w = pool.workers.lock().unwrap().pop().unwrap();
+                for p in &ans.patches {
+                    let Some(file) = llm::resolve(case, &p.file) else {
+                        continue;
+                    };
+                    let Some(src) = sources.get(&file) else {
+                        continue;
+                    };
+                    let Some(m) = llm::to_mutant(&String::from_utf8_lossy(src), p) else {
+                        continue;
+                    };
+                    let t = try_mutant(
+                        case, &mut w, &file, src, &m, failing, &passing, &failure, timeout,
+                    );
+                    if opts.verbose {
+                        eprintln!(
+                            "[llm] {}:{} {} -> {t:?}",
+                            case.rel(&file).display(),
+                            m.line,
+                            m.what
+                        );
+                    }
+                    let c = cands
+                        .entry((file.clone(), m.line))
+                        .or_insert_with(|| Candidate {
+                            file: case.rel(&file).to_path_buf(),
+                            line: m.line,
+                            text: line_text(src, m.line),
+                            score: 0.0,
+                            ochiai: 0.0,
+                            tried: 0,
+                            influenced: 0,
+                            fixes: vec![],
+                        });
+                    if let Trial::Fixed { kept, of } = t {
+                        c.fixes.push(Fix {
+                            what: m.what.clone(),
+                            family: m.family.to_string(),
+                            diff: diff(case.rel(&file), src, &m.apply(src)),
+                            kept,
+                            of,
+                            file: case.rel(&file).to_path_buf(),
+                            patched: String::from_utf8_lossy(&m.apply(src)).into_owned(),
+                        });
+                    }
+                }
+                pool.workers.lock().unwrap().push(w);
+            }
+        }
+    }
     let mut candidates: Vec<Candidate> = cands.into_values().collect();
     for c in &mut candidates {
         let full_fix = c.fixes.iter().any(|f| f.kept == f.of);
@@ -330,7 +421,11 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         } else {
             0.0
         };
+        let llm_bonus = llm_rank
+            .get(&(case.root.join(&c.file), c.line))
+            .map_or(0.0, |&i| 3.0 * (1.0 - i as f64 / 10.0).max(0.1));
         c.score = c.ochiai
+            + llm_bonus
             + if full_fix {
                 10.0
             } else if any_fix {
