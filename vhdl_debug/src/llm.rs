@@ -158,7 +158,7 @@ pub fn ask(prompt: &str, model: Option<&str>) -> Result<Answer> {
         cmd.args(["--model", m]);
     }
     cmd.current_dir(std::env::temp_dir());
-    run(cmd, prompt)
+    run(cmd, prompt, None)
 }
 
 /// How the agent is told to work; it runs in a directory holding `./case`.
@@ -211,6 +211,12 @@ pub fn ask_agent(
     if let Some(m) = model {
         claude.extend(["--model".into(), m.into()]);
     }
+    // Keep every tool call of the agent, to audit what it read.
+    let log = std::env::var_os("VHDL_DEBUG_AGENT_LOG").map(PathBuf::from);
+    if log.is_some() {
+        claude[5] = "stream-json".into();
+        claude.push("--verbose".into());
+    }
     let mut cmd = if hide.is_empty() {
         let mut c = Command::new(&claude[0]);
         c.args(&claude[1..]);
@@ -227,10 +233,10 @@ pub fn ask_agent(
         c
     };
     cmd.current_dir(dir);
-    run(cmd, prompt)
+    run(cmd, prompt, log.as_deref())
 }
 
-fn run(mut cmd: Command, prompt: &str) -> Result<Answer> {
+fn run(mut cmd: Command, prompt: &str, log: Option<&Path>) -> Result<Answer> {
     let out = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -245,7 +251,22 @@ fn run(mut cmd: Command, prompt: &str) -> Result<Answer> {
     if !out.status.success() {
         bail!("claude failed: {}", String::from_utf8_lossy(&out.stderr));
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    if let Some(l) = log {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(l)?;
+        use std::io::Write as _;
+        f.write_all(&out.stdout)?;
+    }
+    // Stream output ends with the result line.
+    let text = String::from_utf8_lossy(&out.stdout);
+    let last = text
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    let v: serde_json::Value = serde_json::from_str(last)?;
     if std::env::var_os("VHDL_DEBUG_LOG").is_some() {
         let g = |k: &str| v.get(k).cloned().unwrap_or_default();
         eprintln!(
