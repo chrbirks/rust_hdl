@@ -259,14 +259,14 @@ fn run(mut cmd: Command, prompt: &str, log: Option<&Path>) -> Result<Answer> {
         use std::io::Write as _;
         f.write_all(&out.stdout)?;
     }
-    // Stream output ends with the result line.
+    // Plain output is one object; stream output has a `result` line among others.
     let text = String::from_utf8_lossy(&out.stdout);
-    let last = text
+    let v: serde_json::Value = text
         .lines()
         .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
-    let v: serde_json::Value = serde_json::from_str(last)?;
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
+        .map_or_else(|| serde_json::from_str(text.trim()), Ok)?;
     if std::env::var_os("VHDL_DEBUG_LOG").is_some() {
         let g = |k: &str| v.get(k).cloned().unwrap_or_default();
         eprintln!(
