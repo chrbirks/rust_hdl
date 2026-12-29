@@ -224,6 +224,7 @@ impl Workspace {
         let coverage = if opts.cover && cover_db.exists() {
             let xml = out_dir.join("cover.xml");
             let st = Command::new("nvc")
+                .current_dir(&out_dir)
                 .arg("--cover-export")
                 .arg("--format=cobertura")
                 .arg("-o")
