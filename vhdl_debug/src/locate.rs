@@ -499,7 +499,14 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
         .iter()
         .filter(|c| c.fixes.iter().any(|f| f.kept == f.of))
         .collect();
-    let sure = full.len() == 1 && !passing.is_empty() && other_sim != Some(true);
+    // Sure needs a small fix: a rewrite that passes is a workaround as often as not.
+    let small = |c: &&Candidate| {
+        c.fixes
+            .iter()
+            .any(|f| f.kept == f.of && changed_lines(&f.diff) <= 3)
+    };
+    let sure =
+        full.len() == 1 && full.iter().all(small) && !passing.is_empty() && other_sim != Some(true);
     let verdict = if full.is_empty() {
         "cause ranked, no tested fix".to_string()
     } else if sure {
@@ -749,6 +756,16 @@ fn read_hits(o: &Outcome, base: &Path) -> Result<LineHits> {
         Some(x) => LineHits::parse(x, base),
         None => Ok(LineHits::default()),
     }
+}
+
+/// Lines a unified diff changes: the larger of removed and added.
+fn changed_lines(diff: &str) -> usize {
+    let n = |c: char, skip: &str| {
+        diff.lines()
+            .filter(|l| l.starts_with(c) && !l.starts_with(skip))
+            .count()
+    };
+    n('-', "---").max(n('+', "+++"))
 }
 
 pub fn line_text(src: &[u8], line: u32) -> String {

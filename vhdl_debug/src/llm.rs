@@ -196,18 +196,32 @@ pub fn to_mutant(src: &str, p: &Patch) -> Option<Mutant> {
     if old.is_empty() || src.matches(old).count() != 1 {
         return None;
     }
-    let start = src.find(old)?;
-    // Leading blank lines of `old` do not count for the line it is about.
-    let lead = old.len() - old.trim_start_matches(['\n', '\r']).len();
-    let line = 1 + src[..start + lead].matches('\n').count() as u32;
+    let at = src.find(old)?;
+    // Credit the lines the patch changes, not the context it quotes.
+    let (a, b) = (old.as_bytes(), p.new.as_bytes());
+    let mut pre = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    pre = a[..pre]
+        .iter()
+        .rposition(|c| *c == b'\n')
+        .map_or(0, |i| i + 1);
+    let max_suf = (a.len() - pre).min(b.len() - pre);
+    let mut suf = (0..max_suf)
+        .take_while(|i| a[a.len() - 1 - i] == b[b.len() - 1 - i])
+        .count();
+    suf = a[a.len() - suf..]
+        .iter()
+        .position(|c| *c == b'\n')
+        .map_or(0, |i| suf - i);
+    let start = at + pre;
+    let line = 1 + src[..start].matches('\n').count() as u32;
     Some(Mutant {
         line,
         edits: vec![Edit {
             start,
-            end: start + old.len(),
-            text: p.new.clone(),
+            end: at + old.len() - suf,
+            text: p.new[pre..p.new.len() - suf].to_string(),
         }],
-        what: format!("patch: {}", short(&p.new)),
+        what: format!("patch: {}", short(&p.new[pre..p.new.len() - suf])),
         family: "llm",
     })
 }
@@ -230,4 +244,22 @@ pub fn resolve(case: &Case, p: &Path) -> Option<PathBuf> {
         .iter()
         .find(|f| case.rel(&f.path) == p || f.path.ends_with(p))
         .map(|f| f.path.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_credits_changed_line() {
+        let src = "a;\nb;\nc;\nd;\n";
+        let p = Patch {
+            file: "x.vhd".into(),
+            old: "a;\nb;\nc;\n".into(),
+            new: "a;\nB;\nc;\n".into(),
+        };
+        let m = to_mutant(src, &p).unwrap();
+        assert_eq!(m.line, 2);
+        assert_eq!(m.apply(src.as_bytes()), b"a;\nB;\nc;\nd;\n");
+    }
 }
