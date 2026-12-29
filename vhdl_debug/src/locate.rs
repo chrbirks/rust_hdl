@@ -354,61 +354,102 @@ pub fn locate(case: &Case, opts: &Options) -> Result<Report> {
                 .collect(),
             notes: &notes,
         };
-        match llm::prompt(case, &ev).and_then(|p| llm::ask(&p, opts.llm_model.as_deref())) {
-            Err(e) => notes.push(format!("Claude step failed: {e:#}")),
-            Ok(ans) => {
-                for (i, s) in ans.suspects.iter().enumerate() {
-                    if let Some(f) = llm::resolve(case, &s.file) {
-                        llm_rank.entry((f, s.line)).or_insert(i);
-                    }
+        let mut feedback = String::new();
+        for round in 0..2 {
+            let asked = llm::prompt(case, &ev).and_then(|mut p| {
+                if !feedback.is_empty() {
+                    p.push_str("\nYour earlier patches were run:\n");
+                    p.push_str(&feedback);
+                    p.push_str("Propose different patches, using what these results show.\n");
                 }
-                let mut w = pool.workers.lock().unwrap().pop().unwrap();
-                for p in &ans.patches {
-                    let Some(file) = llm::resolve(case, &p.file) else {
-                        continue;
-                    };
-                    let Some(src) = sources.get(&file) else {
-                        continue;
-                    };
-                    let Some(m) = llm::to_mutant(&String::from_utf8_lossy(src), p) else {
-                        continue;
-                    };
-                    let t = try_mutant(
-                        case, &mut w, &file, src, &m, failing, &passing, &failure, timeout,
-                    );
-                    if opts.verbose {
-                        eprintln!(
-                            "[llm] {}:{} {} -> {t:?}",
+                llm::ask(&p, opts.llm_model.as_deref())
+            });
+            let mut full = false;
+            match asked {
+                Err(e) => {
+                    notes.push(format!("Claude step failed: {e:#}"));
+                    break;
+                }
+                Ok(ans) => {
+                    for (i, s) in ans.suspects.iter().enumerate() {
+                        if let Some(f) = llm::resolve(case, &s.file) {
+                            llm_rank.entry((f, s.line)).or_insert(i + 10 * round);
+                        }
+                    }
+                    let mut w = pool.workers.lock().unwrap().pop().unwrap();
+                    for p in &ans.patches {
+                        let Some(file) = llm::resolve(case, &p.file) else {
+                            continue;
+                        };
+                        let Some(src) = sources.get(&file) else {
+                            continue;
+                        };
+                        let Some(m) = llm::to_mutant(&String::from_utf8_lossy(src), p) else {
+                            feedback.push_str(&format!(
+                                "- `{}`: `old` text not found exactly once\n",
+                                p.old.trim()
+                            ));
+                            continue;
+                        };
+                        let t = try_mutant(
+                            case, &mut w, &file, src, &m, failing, &passing, &failure, timeout,
+                        );
+                        if opts.verbose {
+                            eprintln!(
+                                "[llm] {}:{} {} -> {t:?}",
+                                case.rel(&file).display(),
+                                m.line,
+                                m.what
+                            );
+                        }
+                        let c = cands
+                            .entry((file.clone(), m.line))
+                            .or_insert_with(|| Candidate {
+                                file: case.rel(&file).to_path_buf(),
+                                line: m.line,
+                                text: line_text(src, m.line),
+                                score: 0.0,
+                                ochiai: 0.0,
+                                tried: 0,
+                                influenced: 0,
+                                fixes: vec![],
+                            });
+                        feedback.push_str(&format!(
+                            "- {}:{} `{}` -> {}\n",
                             case.rel(&file).display(),
                             m.line,
-                            m.what
-                        );
+                            p.new.trim(),
+                            match &t {
+                                Trial::NoCompile => "does not compile".to_string(),
+                                Trial::Same => "the failing test still fails the same way".into(),
+                                Trial::Changed =>
+                                    "the failing test still fails, differently".into(),
+                                Trial::Fixed { kept, of } if kept == of =>
+                                    "every test passes".into(),
+                                Trial::Fixed { kept, of } => format!(
+                                    "the failing test passes but {} of {of} other tests fail",
+                                    of - kept
+                                ),
+                            }
+                        ));
+                        if let Trial::Fixed { kept, of } = t {
+                            full |= kept == of;
+                            c.fixes.push(Fix {
+                                what: m.what.clone(),
+                                family: m.family.to_string(),
+                                diff: diff(case.rel(&file), src, &m.apply(src)),
+                                kept,
+                                of,
+                                file: case.rel(&file).to_path_buf(),
+                                patched: String::from_utf8_lossy(&m.apply(src)).into_owned(),
+                            });
+                        }
                     }
-                    let c = cands
-                        .entry((file.clone(), m.line))
-                        .or_insert_with(|| Candidate {
-                            file: case.rel(&file).to_path_buf(),
-                            line: m.line,
-                            text: line_text(src, m.line),
-                            score: 0.0,
-                            ochiai: 0.0,
-                            tried: 0,
-                            influenced: 0,
-                            fixes: vec![],
-                        });
-                    if let Trial::Fixed { kept, of } = t {
-                        c.fixes.push(Fix {
-                            what: m.what.clone(),
-                            family: m.family.to_string(),
-                            diff: diff(case.rel(&file), src, &m.apply(src)),
-                            kept,
-                            of,
-                            file: case.rel(&file).to_path_buf(),
-                            patched: String::from_utf8_lossy(&m.apply(src)).into_owned(),
-                        });
-                    }
+                    pool.workers.lock().unwrap().push(w);
                 }
-                pool.workers.lock().unwrap().push(w);
+            }
+            if full {
+                break;
             }
         }
     }
