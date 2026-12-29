@@ -199,7 +199,9 @@ pub fn agent_preamble(exe: &Path) -> String {
          Do not look anything up online or fetch other versions of the project. Before you \
          answer, test your best patch: apply it to a copy and run every test; if the failing \
          test still fails or another test breaks, look further and try again. A patch that \
-         only works around the symptom downstream is worse than one at the cause. You have a \
+         only works around the symptom downstream is worse than one at the cause. Put missing \
+         code where the project's own style would put it (a new case alternative just before \
+         `when others`, a new assignment next to its siblings). You have a \
          limited number of turns: end with your answer in time.\n\n",
         exe = exe.display()
     )
